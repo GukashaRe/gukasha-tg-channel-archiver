@@ -135,6 +135,63 @@ jobs:
             mv nginx-release-* "nginx-${V}"
           fi
 
+      # ------------------------------------------------------------------
+      # OpenSSL 4.0 起把 ASN1_INTEGER / ASN1_STRING 变成不透明类型，
+      # nginx 在 1.29.4 才修好（SSL: compatibility with OpenSSL 4.0）。
+      # 稳定分支目前仍是 1.28.x，会直接编译失败，这里给老版本打补丁。
+      # 资料来源：https://docs.openssl.org/master/man7/ossl-guide-migration/
+      # ------------------------------------------------------------------
+      - name: 适配 OpenSSL 4.0（按需打补丁）
+        env:
+          V: ${{ steps.ver.outputs.nginx }}
+        run: |
+          set -euo pipefail
+          SRC="nginx-${V}/src/event/ngx_event_openssl_stapling.c"
+          MARK="patch-openssl40"
+
+          # 已经用 ASN1_STRING_length 访问器了（>= 1.29.4）就不用动
+          if grep -q "ASN1_STRING_length(serial)" "$SRC"; then
+            echo "nginx ${V} 原生兼容 OpenSSL 4.0，跳过补丁"
+            exit 0
+          fi
+
+          echo "nginx ${V} 使用 ASN1_INTEGER 内部成员，应用 OpenSSL 4.0 兼容补丁"
+
+          # 所有替换都写成独立的正则（先访问器符号、后成员名），
+          # 否则 sed 是顺序执行的，第一条把 serial->length 改掉之后，
+          # 第二条里 "serial->data, serial->length" 就再也匹配不上了。
+          python3 - "$SRC" <<'PYEOF'
+          import re, sys
+          path = sys.argv[1]
+          src = open(path, encoding="utf-8").read()
+
+          # 1) ASN1_INTEGER 已不透明：成员访问 -> 访问器
+          src = re.sub(r"\bserial->data\b", "ASN1_STRING_get0_data(serial)", src)
+          src = re.sub(r"\bserial->length\b", "ASN1_STRING_length(serial)", src)
+
+          # 2) X509_get_subject_name()/X509_get_issuer_name() 在 4.0 返回 const，
+          #    只把「接收这些返回值的局部变量」改成 const 指针，避免 -Werror 致命。
+          #    [ \t] 而不是 \s：否则会跨行把下一个参数的星号也吃掉。
+          src = re.sub(
+              r"(\bX509_NAME[ \t]+)\*(name|sname|iname)[ \t]*;",
+              r"\1*const \2;",
+              src,
+          )
+
+          open(path, "w", encoding="utf-8").write(src)
+          print("patched:", path)
+          PYEOF
+
+          # 补丁点没全部替换到就失败，避免带着不完整修改继续编下去
+          if grep -n "serial->length\|serial->data" "$SRC"; then
+            echo "::error::ASN1_INTEGER 补丁未完全生效，上面是剩余引用"
+            exit 1
+          fi
+
+          grep -n "ASN1_STRING_length(serial)\|ASN1_STRING_get0_data(serial)\|const name\|const sname\|const iname" "$SRC" || true
+          echo "${MARK}" > "nginx-${V}/.${MARK}"
+          echo "补丁完成"
+
       - name: 校验 Nginx 源码
         env:
           V: ${{ steps.ver.outputs.nginx }}
@@ -151,7 +208,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: openssl-prefix
-          key: ${{ runner.os }}-openssl-${{ steps.ver.outputs.openssl }}-static-v3
+          key: ${{ runner.os }}-openssl-${{ steps.ver.outputs.openssl }}-static-v4
 
       - name: 编译 OpenSSL
         id: ossl-build
