@@ -2,288 +2,432 @@ name: Build Nginx with Post-Quantum OpenSSL
 
 on:
   workflow_dispatch:
+    inputs:
+      nginx_version:
+        description: 'Nginx 版本，留空自动取最新稳定版'
+        required: false
+        default: ''
+      openssl_version:
+        description: 'OpenSSL 版本或 tag，留空自动取最新 release'
+        required: false
+        default: ''
   schedule:
-    - cron: '0 0 1,16 * *'   # 每半月自动编译（每月 1 日、16 日 00:00 UTC）
+    - cron: '0 0 1,16 * *'   # 每月 1 日、16 日 00:00 UTC
+
+permissions:
+  contents: write
+
+# 避免定时任务和手动触发同时跑、互相抢 release tag
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  OPENSSL_PREFIX: ${{ github.workspace }}/openssl-prefix
+  NGINX_PREFIX: /usr/local/nginx
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      packages: write
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: 缓存APT包
-        uses: actions/cache@v4
-        id: apt-cache
-        with:
-          path: /var/cache/apt/archives
-          key: ${{ runner.os }}-apt-${{ hashFiles('**/apt-packages.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-apt-
+      # ------------------------------------------------------------------
+      # 1. 先解析版本号，再决定缓存 key —— 缓存才有意义
+      # ------------------------------------------------------------------
+      - name: 解析版本号
+        id: ver
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_NGINX: ${{ inputs.nginx_version }}
+          INPUT_OPENSSL: ${{ inputs.openssl_version }}
+        run: |
+          set -euo pipefail
+          API="https://api.github.com"
+          AUTH=(-H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json")
 
+          # ---------- Nginx ----------
+          NGINX_VERSION="${INPUT_NGINX}"
+          if [ -z "${NGINX_VERSION}" ]; then
+            TAGS=$(curl -fsSL "${AUTH[@]}" "${API}/repos/nginx/nginx/tags?per_page=100" || true)
+            ALL=$(printf '%s' "${TAGS}" \
+              | grep -oP '"name":\s*"release-\K[0-9]+\.[0-9]+\.[0-9]+' \
+              | sort -uV || true)
+            # 偶数次版本号 = 稳定版（1.28.x），奇数次 = mainline（1.29.x）
+            NGINX_VERSION=$(printf '%s\n' "${ALL}" | awk -F. '$2 % 2 == 0' | tail -1)
+            [ -n "${NGINX_VERSION}" ] || NGINX_VERSION=$(printf '%s\n' "${ALL}" | tail -1)
+          fi
+          if [[ ! "${NGINX_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::无法解析 Nginx 版本号: '${NGINX_VERSION}'"
+            exit 1
+          fi
+
+          # ---------- OpenSSL ----------
+          OSSL_TAG="${INPUT_OPENSSL}"
+          if [ -z "${OSSL_TAG}" ]; then
+            OSSL_TAG=$(curl -fsSL "${AUTH[@]}" "${API}/repos/openssl/openssl/releases/latest" \
+              | grep -oP '"tag_name":\s*"\K[^"]+' | head -1 || true)
+          fi
+          if [ -z "${OSSL_TAG}" ]; then
+            echo "::error::无法获取 OpenSSL release 信息（可能被 API 限流）"
+            exit 1
+          fi
+          case "${OSSL_TAG}" in
+            openssl-*) ;;
+            *) OSSL_TAG="openssl-${OSSL_TAG}" ;;
+          esac
+          OSSL_VER="${OSSL_TAG#openssl-}"
+
+          echo "nginx=${NGINX_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "openssl=${OSSL_VER}" >> "$GITHUB_OUTPUT"
+          echo "openssl_tag=${OSSL_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Nginx:   ${NGINX_VERSION}"
+          echo "OpenSSL: ${OSSL_VER} (${OSSL_TAG})"
+
+      # ------------------------------------------------------------------
+      # 2. 依赖：libpcre3-dev 在 Ubuntu 25.10+ 已被移除，统一改用 PCRE2
+      # ------------------------------------------------------------------
       - name: 安装构建依赖
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             build-essential \
             git \
             wget \
             curl \
             perl \
-            libpcre3-dev \
-            zlib1g-dev \
-            ca-certificates
+            ca-certificates \
+            libpcre2-dev \
+            zlib1g-dev
 
-      - name: 缓存OpenSSL源码
+      # ------------------------------------------------------------------
+      # 3. Nginx 源码缓存：key 精确到版本且不带 restore-keys，
+      #    否则命中旧版本目录会导致后面 cd 失败
+      # ------------------------------------------------------------------
+      - name: 缓存 Nginx 源码
+        id: cache-nginx-src
+        uses: actions/cache@v4
+        with:
+          path: nginx-${{ steps.ver.outputs.nginx }}
+          key: ${{ runner.os }}-nginx-src-${{ steps.ver.outputs.nginx }}
+
+      - name: 下载 Nginx 源码
+        if: steps.cache-nginx-src.outputs.cache-hit != 'true'
+        env:
+          V: ${{ steps.ver.outputs.nginx }}
+        run: |
+          set -euo pipefail
+          rm -rf "nginx-${V}" "nginx-${V}.tar.gz"
+          echo "下载 nginx-${V}"
+          if ! wget -q "https://nginx.org/download/nginx-${V}.tar.gz"; then
+            echo "nginx.org 下载失败，改用 GitHub 归档"
+            wget -q -O "nginx-${V}.tar.gz" \
+              "https://github.com/nginx/nginx/archive/refs/tags/release-${V}.tar.gz"
+          fi
+          tar -xzf "nginx-${V}.tar.gz"
+          rm -f "nginx-${V}.tar.gz"
+          # GitHub 归档解出来是 nginx-release-x.y.z，统一改名
+          if [ ! -d "nginx-${V}" ]; then
+            mv nginx-release-* "nginx-${V}"
+          fi
+
+      - name: 校验 Nginx 源码
+        env:
+          V: ${{ steps.ver.outputs.nginx }}
+        run: |
+          set -euo pipefail
+          test -x "nginx-${V}/configure" || { echo "::error::nginx-${V}/configure 不存在"; exit 1; }
+
+      # ------------------------------------------------------------------
+      # 4. OpenSSL 装进工作区（不需要 sudo，缓存能正常还原和命中）
+      #    key 带上版本号，OpenSSL 出新版会自动重建而不是永远吃旧缓存
+      # ------------------------------------------------------------------
+      - name: 缓存 OpenSSL 产物
         id: cache-openssl
         uses: actions/cache@v4
         with:
-          path: /tmp/openssl-source
-          key: ${{ runner.os }}-openssl-${{ hashFiles('**/openssl-version.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-openssl-
+          path: openssl-prefix
+          key: ${{ runner.os }}-openssl-${{ steps.ver.outputs.openssl }}-static-v1
 
-      - name: Get latest Nginx version
-        id: nginx-latest
+      - name: 编译 OpenSSL
+        env:
+          OSSL_TAG: ${{ steps.ver.outputs.openssl_tag }}
         run: |
-          # 从nginx.org获取最新稳定版，清理版本号
-          NGINX_VERSION=$(curl -s https://nginx.org/en/download.html | grep -oP 'nginx-\K[0-9]+\.[0-9]+\.[0-9]+' | head -1 | tr -d '\n\r' | xargs)
-          if [ -z "$NGINX_VERSION" ] || [ ${#NGINX_VERSION} -gt 15 ]; then
-            # 如果获取失败或格式不对，从GitHub获取
-            NGINX_VERSION=$(curl -s https://api.github.com/repos/nginx/nginx/tags | grep -oP '"name":\s*"release-\K[0-9]+\.[0-9]+\.[0-9]+' | head -1 | tr -d '\n\r' | xargs)
-          fi
-          # 再次验证版本号格式
-          if [[ ! "$NGINX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "ERROR: Invalid version format: $NGINX_VERSION"
-            exit 1
-          fi
-          echo "version=$NGINX_VERSION" >> $GITHUB_OUTPUT
-          echo "Selected Nginx version: $NGINX_VERSION"
-
-      - name: 缓存Nginx源码
-        id: cache-nginx-source
-        uses: actions/cache@v4
-        with:
-          path: nginx-${{ steps.nginx-latest.outputs.version }}
-          key: ${{ runner.os }}-nginx-source-${{ steps.nginx-latest.outputs.version }}
-          restore-keys: |
-            ${{ runner.os }}-nginx-source-
-
-      - name: 下载Nginx源码
-        if: steps.cache-nginx-source.outputs.cache-hit != 'true'
-        run: |
-          NGINX_VERSION="${{ steps.nginx-latest.outputs.version }}"
-          # 去除可能的空白字符
-          NGINX_VERSION=$(echo "$NGINX_VERSION" | xargs)
-          echo "Downloading nginx-${NGINX_VERSION}.tar.gz"
-          
-          # 尝试从nginx.org下载
-          if wget "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz"; then
-            echo "Successfully downloaded from nginx.org"
-          else
-            echo "Failed to download from nginx.org, trying GitHub..."
-            wget "https://github.com/nginx/nginx/archive/refs/tags/release-${NGINX_VERSION}.tar.gz" -O "nginx-${NGINX_VERSION}.tar.gz"
-          fi
-          
-          tar -xzf "nginx-${NGINX_VERSION}.tar.gz"
-          echo "下载完成: nginx-${NGINX_VERSION}"
-
-      - name: Download and build latest OpenSSL from GitHub
-        id: openssl-build
-        run: |
-          cd /tmp
-          
-          # 检查缓存
-          if [ -d "openssl-source" ] && [ -f "openssl-source/.built" ]; then
-            echo "Using cached OpenSSL build"
-            sudo cp -r openssl-source/* /usr/local/openssl-pqc/ 2>/dev/null || true
-            OPENSSL_VERSION=$(cat openssl-source/VERSION 2>/dev/null || echo "cached")
-            echo "version=$OPENSSL_VERSION" >> $GITHUB_OUTPUT
-            echo "OPENSSL_VERSION=$OPENSSL_VERSION" >> $GITHUB_ENV
+          set -euo pipefail
+          if [ -f "${OPENSSL_PREFIX}/lib/libssl.a" ] && [ -x "${OPENSSL_PREFIX}/bin/openssl" ]; then
+            echo "命中缓存: $("${OPENSSL_PREFIX}/bin/openssl" version)"
             exit 0
           fi
-          
-          OPENSSL_URL=$(curl -s https://api.github.com/repos/openssl/openssl/releases/latest | grep -oP '"tarball_url":\s*"\K[^"]+')
-          
-          if [ -z "$OPENSSL_URL" ]; then
-            OPENSSL_URL="https://github.com/openssl/openssl/archive/master.tar.gz"
-          fi
-          
-          wget "$OPENSSL_URL" -O openssl-latest.tar.gz
-          tar -xzf openssl-latest.tar.gz
-          OPENSSL_DIR=$(find . -maxdepth 1 -type d -name "openssl-*" | head -1 | sed 's/^\.\///')
-          
-          cd "$OPENSSL_DIR"
-          
-          OPENSSL_VERSION=$(./Configure --version 2>&1 | head -1 | awk '{print $2}')
-          echo "version=$OPENSSL_VERSION" >> $GITHUB_OUTPUT
-          echo "OPENSSL_VERSION=$OPENSSL_VERSION" >> $GITHUB_ENV
-          
-          echo "Building OpenSSL version: $OPENSSL_VERSION"
-          
+
+          rm -rf openssl-src openssl.tar.gz
+          mkdir -p openssl-src
+          echo "下载 ${OSSL_TAG}"
+          curl -fsSL -o openssl.tar.gz \
+            "https://github.com/openssl/openssl/archive/refs/tags/${OSSL_TAG}.tar.gz"
+          tar -xzf openssl.tar.gz -C openssl-src --strip-components=1
+          rm -f openssl.tar.gz
+          cd openssl-src
+
           ./config \
-            --prefix=/usr/local/openssl-pqc \
-            --openssldir=/usr/local/openssl-pqc \
+            --prefix="${OPENSSL_PREFIX}" \
+            --openssldir="${OPENSSL_PREFIX}" \
             --libdir=lib \
             enable-tls1_3 \
             no-shared \
             no-comp \
             no-deprecated \
             no-ssl3 \
-            no-ssl3-method
-          
-          make -j$(nproc)
-          sudo make install_sw
-          
-          # 保存到缓存目录
-          mkdir -p /tmp/openssl-source
-          sudo cp -r /usr/local/openssl-pqc/* /tmp/openssl-source/
-          echo "$OPENSSL_VERSION" > /tmp/openssl-source/VERSION
-          touch /tmp/openssl-source/.built
+            no-ssl3-method \
+            no-tests \
+            no-docs
 
-      - name: 缓存Nginx编译产物
-        id: cache-nginx-objs
-        uses: actions/cache@v4
-        with:
-          path: |
-            nginx-${{ steps.nginx-latest.outputs.version }}/objs
-            nginx-${{ steps.nginx-latest.outputs.version }}/Makefile
-          key: ${{ runner.os }}-nginx-objs-${{ steps.nginx-latest.outputs.version }}-${{ steps.openssl-build.outputs.version }}
-          restore-keys: |
-            ${{ runner.os }}-nginx-objs-${{ steps.nginx-latest.outputs.version }}-
-            ${{ runner.os }}-nginx-objs-
+          make -j"$(nproc)"
+          make install_sw
+          "${OPENSSL_PREFIX}/bin/openssl" version
 
-      - name: Configure and build Nginx
-        if: steps.cache-nginx-objs.outputs.cache-hit != 'true'
+      - name: 检测 QUIC / HTTP3 能力
+        id: quic
         run: |
-          NGINX_VERSION="${{ steps.nginx-latest.outputs.version }}"
-          NGINX_VERSION=$(echo "$NGINX_VERSION" | xargs)
-          cd "nginx-$NGINX_VERSION"
-          
-          ./configure \
-            --prefix=/usr/local/nginx \
-            --with-compat \
-            --with-file-aio \
-            --with-threads \
-            --with-http_ssl_module \
-            --with-http_v2_module \
-            --with-http_v3_module \
-            --with-http_addition_module \
-            --with-http_auth_request_module \
-            --with-http_dav_module \
-            --with-http_flv_module \
-            --with-http_gunzip_module \
-            --with-http_gzip_static_module \
-            --with-http_mp4_module \
-            --with-http_random_index_module \
-            --with-http_realip_module \
-            --with-http_secure_link_module \
-            --with-http_slice_module \
-            --with-http_stub_status_module \
-            --with-http_sub_module \
-            --with-mail \
-            --with-mail_ssl_module \
-            --with-stream \
-            --with-stream_realip_module \
-            --with-stream_ssl_module \
-            --with-stream_ssl_preread_module \
-            --with-cc-opt="-I/usr/local/openssl-pqc/include -Wno-error=implicit-function-declaration" \
-            --with-ld-opt="-L/usr/local/openssl-pqc/lib -Wl,-rpath,/usr/local/openssl-pqc/lib"
-          
-          sed -i 's/-Werror//g' auto/cc/gcc
-          make -j$(nproc)
-
-      - name: Test Nginx binary
-        run: |
-          NGINX_VERSION="${{ steps.nginx-latest.outputs.version }}"
-          NGINX_VERSION=$(echo "$NGINX_VERSION" | xargs)
-          cd "nginx-$NGINX_VERSION"
-          ./objs/nginx -v
-          ./objs/nginx -V 2>&1 | grep "built with OpenSSL"
-
-      - name: Extract OpenSSL version from nginx binary
-        id: extract-openssl
-        run: |
-          NGINX_VERSION="${{ steps.nginx-latest.outputs.version }}"
-          NGINX_VERSION=$(echo "$NGINX_VERSION" | xargs)
-          cd "nginx-$NGINX_VERSION"
-          OPENSSL_VER=$(./objs/nginx -V 2>&1 | grep -oP 'built with OpenSSL \K[0-9]+\.[0-9]+\.[0-9]+' | head -1)
-          if [ -z "$OPENSSL_VER" ]; then
-            OPENSSL_VER="${{ steps.openssl-build.outputs.version }}"
+          set -euo pipefail
+          if [ -f "${OPENSSL_PREFIX}/include/openssl/quic.h" ] \
+             || grep -qs "SSL_set_quic_tls_cbs" "${OPENSSL_PREFIX}/include/openssl/ssl.h"; then
+            echo "http3=yes" >> "$GITHUB_OUTPUT"
+            echo "OpenSSL 带 QUIC API，将尝试启用 HTTP/3"
+          else
+            echo "http3=no" >> "$GITHUB_OUTPUT"
+            echo "::notice::OpenSSL 无 QUIC API，本次只编译 HTTP/2"
           fi
-          echo "version=$OPENSSL_VER" >> $GITHUB_OUTPUT
-          echo "Extracted OpenSSL version: $OPENSSL_VER"
 
-      - name: Package binary
+      # ------------------------------------------------------------------
+      # 5. 编译 Nginx
+      #    - 去掉 -Werror 必须在 ./configure 之前，否则 patch 生效不了
+      #    - HTTP/3 采用「能开就开，开不了自动退回 HTTP/2」
+      # ------------------------------------------------------------------
+      - name: 配置并编译 Nginx
+        id: nginx-build
+        env:
+          V: ${{ steps.ver.outputs.nginx }}
+          QUIC_OK: ${{ steps.quic.outputs.http3 }}
         run: |
-          NGINX_VERSION="${{ steps.nginx-latest.outputs.version }}"
-          NGINX_VERSION=$(echo "$NGINX_VERSION" | xargs)
-          OPENSSL_VERSION="${{ steps.extract-openssl.outputs.version }}"
-          
+          set -euo pipefail
+          cd "nginx-${V}"
+
+          # nginx 默认给 gcc 加 -Werror，新版 gcc 容易直接把构建打死
+          sed -i 's/-Werror//g' auto/cc/gcc
+
+          CC_OPT="-I${OPENSSL_PREFIX}/include -Wno-error=implicit-function-declaration"
+          LD_OPT="-L${OPENSSL_PREFIX}/lib"
+
+          MODULES=(
+            --prefix="${NGINX_PREFIX}"
+            --with-compat
+            --with-file-aio
+            --with-threads
+            --with-http_ssl_module
+            --with-http_v2_module
+            --with-http_addition_module
+            --with-http_auth_request_module
+            --with-http_dav_module
+            --with-http_flv_module
+            --with-http_gunzip_module
+            --with-http_gzip_static_module
+            --with-http_mp4_module
+            --with-http_random_index_module
+            --with-http_realip_module
+            --with-http_secure_link_module
+            --with-http_slice_module
+            --with-http_stub_status_module
+            --with-http_sub_module
+            --with-mail
+            --with-mail_ssl_module
+            --with-stream
+            --with-stream_realip_module
+            --with-stream_ssl_module
+            --with-stream_ssl_preread_module
+          )
+
+          do_configure() {
+            local with_v3="$1"
+            local args=("${MODULES[@]}")
+            if [ "${with_v3}" = "yes" ]; then
+              args+=(--with-http_v3_module)
+            fi
+            ./configure "${args[@]}" --with-cc-opt="${CC_OPT}" --with-ld-opt="${LD_OPT}"
+          }
+
+          HTTP3_ENABLED=no
+          if [ "${QUIC_OK}" = "yes" ]; then
+            if do_configure yes > configure.log 2>&1; then
+              HTTP3_ENABLED=yes
+            else
+              echo "::warning::启用 HTTP/3 失败，退回 HTTP/2 重试"
+              tail -n 40 configure.log
+              do_configure no > configure.log 2>&1
+            fi
+          else
+            do_configure no > configure.log 2>&1
+          fi
+          rm -f configure.log
+
+          make -j"$(nproc)"
+          echo "http3=${HTTP3_ENABLED}" >> "$GITHUB_OUTPUT"
+          echo "HTTP/3 enabled: ${HTTP3_ENABLED}"
+
+      # ------------------------------------------------------------------
+      # 6. 验证：静态链接情况 + 配置语法自检
+      # ------------------------------------------------------------------
+      - name: 测试 Nginx 二进制
+        env:
+          V: ${{ steps.ver.outputs.nginx }}
+        run: |
+          set -euo pipefail
+          cd "nginx-${V}"
+          ./objs/nginx -v
+          ./objs/nginx -V 2>&1 | tee /tmp/nginx-V.txt
+          grep -q "built with OpenSSL" /tmp/nginx-V.txt
+
+          echo "--- 动态依赖（no-shared 构建应当看不到 libssl）---"
+          ldd objs/nginx || true
+          if ldd objs/nginx 2>/dev/null | grep -qi "libssl\|libcrypto"; then
+            echo "::warning::nginx 仍动态依赖 OpenSSL，产物可能不自包含"
+          fi
+
+          echo "--- 配置语法自检 ---"
+          mkdir -p /tmp/ng/logs
+          cat > /tmp/ng/nginx.conf <<'NGXCONF'
+          worker_processes 1;
+          error_log /tmp/ng/logs/error.log;
+          pid /tmp/ng/nginx.pid;
+          events { worker_connections 64; }
+          http {
+              access_log off;
+              server {
+                  listen 127.0.0.1:18080;
+                  location / { return 200 "ok\n"; }
+              }
+          }
+          NGXCONF
+          ./objs/nginx -p /tmp/ng -c /tmp/ng/nginx.conf -t
+
+      - name: 提取 OpenSSL 版本
+        id: ossl
+        env:
+          V: ${{ steps.ver.outputs.nginx }}
+          RESOLVED: ${{ steps.ver.outputs.openssl }}
+        run: |
+          set -euo pipefail
+          cd "nginx-${V}"
+          VER=$(./objs/nginx -V 2>&1 \
+            | grep -oP 'built with OpenSSL \K[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+          [ -n "${VER}" ] || VER="${RESOLVED}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "OpenSSL 版本: ${VER}"
+
+      - name: 打包
+        env:
+          V: ${{ steps.ver.outputs.nginx }}
+          OSSL_VER: ${{ steps.ossl.outputs.version }}
+          HTTP3: ${{ steps.nginx-build.outputs.http3 }}
+        run: |
+          set -euo pipefail
+          rm -rf nginx-pqc
           mkdir -p nginx-pqc/usr/local/nginx
-          cp "nginx-$NGINX_VERSION/objs/nginx" nginx-pqc/usr/local/nginx/
-          cp -r "nginx-$NGINX_VERSION/conf" nginx-pqc/usr/local/nginx/
-          
-          mkdir -p nginx-pqc/usr/local/nginx/logs
-          mkdir -p nginx-pqc/usr/local/nginx/client_body_temp
-          mkdir -p nginx-pqc/usr/local/nginx/proxy_temp
-          mkdir -p nginx-pqc/usr/local/nginx/fastcgi_temp
-          mkdir -p nginx-pqc/usr/local/nginx/uwsgi_temp
-          mkdir -p nginx-pqc/usr/local/nginx/scgi_temp
-          
-          cat > nginx-pqc/start-nginx.sh << 'EOF'
-          #!/bin/bash
-          NGINX_HOME="/usr/local/nginx"
-          export LD_LIBRARY_PATH=/usr/local/openssl-pqc/lib:$LD_LIBRARY_PATH
-          
-          for dir in logs client_body_temp proxy_temp fastcgi_temp uwsgi_temp scgi_temp; do
-              [ -d "$NGINX_HOME/$dir" ] || mkdir -p "$NGINX_HOME/$dir"
+
+          cp "nginx-${V}/objs/nginx"  nginx-pqc/usr/local/nginx/
+          cp -r "nginx-${V}/conf"     nginx-pqc/usr/local/nginx/
+
+          for d in logs client_body_temp proxy_temp fastcgi_temp uwsgi_temp scgi_temp; do
+            mkdir -p "nginx-pqc/usr/local/nginx/${d}"
           done
-          
-          exec $NGINX_HOME/nginx -c $NGINX_HOME/conf/nginx.conf "$@"
-          EOF
-          
+
+          cat > nginx-pqc/start-nginx.sh <<'STARTSH'
+          #!/bin/bash
+          set -e
+          NGINX_HOME="/usr/local/nginx"
+          # 纯静态构建时这行无副作用；将来若改 shared 构建，靠它找到 libssl/libcrypto
+          export LD_LIBRARY_PATH="/usr/local/openssl-pqc/lib:${LD_LIBRARY_PATH}"
+          for dir in logs client_body_temp proxy_temp fastcgi_temp uwsgi_temp scgi_temp; do
+              [ -d "${NGINX_HOME}/${dir}" ] || mkdir -p "${NGINX_HOME}/${dir}"
+          done
+          exec "${NGINX_HOME}/nginx" -c "${NGINX_HOME}/conf/nginx.conf" "$@"
+          STARTSH
           chmod +x nginx-pqc/start-nginx.sh
-          
-          cat > nginx-pqc/VERSION << EOF
-          Nginx: $NGINX_VERSION
-          OpenSSL: ${OPENSSL_VERSION:-latest}
-          Build Date: $(date -u +"%Y-%m-%d %H:%M:%S UTC")
-          EOF
-          
+
+          {
+            echo "Nginx:      ${V}"
+            echo "OpenSSL:    ${OSSL_VER}"
+            echo "HTTP/3:     ${HTTP3}"
+            echo "Platform:   linux/amd64"
+            echo "Build Date: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+            echo "Builder:    $(. /etc/os-release && echo "${PRETTY_NAME}")"
+            echo
+            echo "PQC KEM 算法:"
+            "${OPENSSL_PREFIX}/bin/openssl" list -kem-algorithms 2>/dev/null | grep -i 'ml-kem' || echo '  (无法枚举)'
+            echo
+            echo "nginx -V:"
+            "nginx-${V}/objs/nginx" -V 2>&1
+          } > nginx-pqc/BUILD-INFO
+
           tar -czf nginx-pqc-linux-amd64.tar.gz nginx-pqc/
+          sha256sum nginx-pqc-linux-amd64.tar.gz > nginx-pqc-linux-amd64.tar.gz.sha256
+          cat nginx-pqc/BUILD-INFO
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: nginx-pqc-linux-amd64
-          path: nginx-pqc-linux-amd64.tar.gz
+          path: |
+            nginx-pqc-linux-amd64.tar.gz
+            nginx-pqc-linux-amd64.tar.gz.sha256
           retention-days: 30
 
+      - name: 检查 Release 是否已存在
+        id: rel
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V: ${{ steps.ver.outputs.nginx }}
+          OSSL_VER: ${{ steps.ossl.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="nginx-${V}-openssl-${OSSL_VER}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "exists=true"  >> "$GITHUB_OUTPUT"
+            echo "Release ${TAG} 已存在，跳过发布"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create GitHub Release
-        if: github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v1
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.rel.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v2
         with:
-          tag_name: nginx-${{ steps.nginx-latest.outputs.version }}-openssl-${{ steps.extract-openssl.outputs.version }}
-          name: "Nginx ${{ steps.nginx-latest.outputs.version }} + OpenSSL ${{ steps.extract-openssl.outputs.version }}"
+          tag_name: ${{ steps.rel.outputs.tag }}
+          name: "Nginx ${{ steps.ver.outputs.nginx }} + OpenSSL ${{ steps.ossl.outputs.version }}"
           body: |
-            Nginx with Latest OpenSSL (Post-Quantum Support)
-            
-            Components:
-            - Nginx: ${{ steps.nginx-latest.outputs.version }}
-            - OpenSSL: ${{ steps.extract-openssl.outputs.version }}
-            - Platform: Linux AMD64
-            - TLS 1.3 with PQC support
-            
-            Installation:
-            tar -xzf nginx-pqc-linux-amd64.tar.gz
-            cd nginx-pqc
-            ./start-nginx.sh
-          files: nginx-pqc-linux-amd64.tar.gz
+            Nginx with latest OpenSSL (Post-Quantum ready)
+
+            | 组件 | 版本 |
+            | --- | --- |
+            | Nginx | ${{ steps.ver.outputs.nginx }} |
+            | OpenSSL | ${{ steps.ossl.outputs.version }} |
+            | HTTP/3 | ${{ steps.nginx-build.outputs.http3 }} |
+            | 平台 | Linux AMD64 |
+
+            使用方式：
+
+                tar -xzf nginx-pqc-linux-amd64.tar.gz
+                cd nginx-pqc && ./start-nginx.sh
+
+            校验完整性：sha256sum -c nginx-pqc-linux-amd64.tar.gz.sha256
+          files: |
+            nginx-pqc-linux-amd64.tar.gz
+            nginx-pqc-linux-amd64.tar.gz.sha256
           draft: false
           prerelease: true
         env:
