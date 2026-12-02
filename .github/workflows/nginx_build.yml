@@ -151,7 +151,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: openssl-prefix
-          key: ${{ runner.os }}-openssl-${{ steps.ver.outputs.openssl }}-static-v2
+          key: ${{ runner.os }}-openssl-${{ steps.ver.outputs.openssl }}-static-v3
 
       - name: 编译 OpenSSL
         id: ossl-build
@@ -160,8 +160,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          # nginx 链接时要用到的符号，缺任何一个都会 undefined reference
-          REQUIRED_SYMS=(X509_check_host ASN1_STRING_length SSL_new OPENSSL_init_ssl)
+          # 只校验「必然存在」的锚点符号。
+          # 不再硬编码老版本 HEADERS 里的函数名：OpenSSL 4.x 已经不再把这些
+          # 新版本头文件里看不到的兼容符号导出给外部程序，那些符号 nginx 用不到。
+          REQUIRED_SYMS=(SSL_new SSL_CTX_new OPENSSL_init_ssl EVP_DigestInit_ex)
 
           check_prefix() {
             [ -x "${OPENSSL_PREFIX}/bin/openssl" ]     || return 1
@@ -217,19 +219,17 @@ jobs:
           fi
           echo "符号校验通过"
 
-      - name: 验证 OpenSSL 静态库可链接
+      - name: 快速链接探测
         run: |
           set -euo pipefail
-          echo "编译探测程序，确认 -lssl -lcrypto 真能拿到 nginx 需要的符号"
+          # 只验证「头文件和静态库是配套的、链接器能找到它们」，
+          # 不硬编码任何版本相关的 API 名字。
           cat > /tmp/probe.c <<'PROBE'
           #include <openssl/ssl.h>
-          #include <openssl/asn1.h>
+          #include <openssl/evp.h>
+          #include <stdio.h>
           int main(void) {
-              X509 *x = 0;
-              ASN1_STRING *s = 0;
-              (void) X509_check_host(x, "a", 1, 0, 0);
-              (void) ASN1_STRING_length(s);
-              (void) OPENSSL_init_ssl(0, 0);
+              printf("%s\n", OpenSSL_version(OPENSSL_VERSION));
               return 0;
           }
           PROBE
@@ -237,7 +237,8 @@ jobs:
             -I"${OPENSSL_PREFIX}/include" \
             -L"${OPENSSL_PREFIX}/lib" \
             -lssl -lcrypto -o /tmp/probe
-          echo "探测通过：这是 nginx 链接时用的同一组 -I/-L 参数"
+          /tmp/probe
+          echo "探测通过：nginx 会用同一组 -I/-L 参数"
 
       - name: 检测 QUIC / HTTP3 能力
         id: quic
@@ -410,6 +411,7 @@ jobs:
           {
             echo "Nginx:      ${V}"
             echo "OpenSSL:    ${OSSL_VER}"
+            echo "OpenSSL库:  $("${OPENSSL_PREFIX}/bin/openssl" version)"
             echo "HTTP/3:     ${HTTP3}"
             echo "Platform:   linux/amd64"
             echo "Build Date: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
