@@ -17,7 +17,6 @@ on:
 permissions:
   contents: write
 
-# 避免定时任务和手动触发同时跑、互相抢 release tag
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -33,7 +32,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       # ------------------------------------------------------------------
       # 1. 先解析版本号，再决定缓存 key —— 缓存才有意义
@@ -56,7 +55,6 @@ jobs:
             ALL=$(printf '%s' "${TAGS}" \
               | grep -oP '"name":\s*"release-\K[0-9]+\.[0-9]+\.[0-9]+' \
               | sort -uV || true)
-            # 偶数次版本号 = 稳定版（1.28.x），奇数次 = mainline（1.29.x）
             NGINX_VERSION=$(printf '%s\n' "${ALL}" | awk -F. '$2 % 2 == 0' | tail -1)
             [ -n "${NGINX_VERSION}" ] || NGINX_VERSION=$(printf '%s\n' "${ALL}" | tail -1)
           fi
@@ -88,9 +86,9 @@ jobs:
           echo "OpenSSL: ${OSSL_VER} (${OSSL_TAG})"
 
       # ------------------------------------------------------------------
-      # 2. 依赖：libpcre3-dev 在 Ubuntu 25.10+ 已被移除，统一改用 PCRE2
+      # 2. 依赖 + 打包工具 nFPM（一条命令出 deb/rpm/apk）
       # ------------------------------------------------------------------
-      - name: 安装构建依赖
+      - name: 安装构建依赖与 nFPM
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -102,15 +100,18 @@ jobs:
             perl \
             ca-certificates \
             libpcre2-dev \
-            zlib1g-dev
+            zlib1g-dev \
+            rpm
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+          "$HOME/go/bin/nfpm" --version
 
       # ------------------------------------------------------------------
-      # 3. Nginx 源码缓存：key 精确到版本且不带 restore-keys，
-      #    否则命中旧版本目录会导致后面 cd 失败
+      # 3. Nginx 源码缓存
       # ------------------------------------------------------------------
       - name: 缓存 Nginx 源码
         id: cache-nginx-src
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: nginx-${{ steps.ver.outputs.nginx }}
           key: ${{ runner.os }}-nginx-src-${{ steps.ver.outputs.nginx }}
@@ -130,16 +131,12 @@ jobs:
           fi
           tar -xzf "nginx-${V}.tar.gz"
           rm -f "nginx-${V}.tar.gz"
-          # GitHub 归档解出来是 nginx-release-x.y.z，统一改名
           if [ ! -d "nginx-${V}" ]; then
             mv nginx-release-* "nginx-${V}"
           fi
 
       # ------------------------------------------------------------------
-      # OpenSSL 4.0 起把 ASN1_INTEGER / ASN1_STRING 变成不透明类型，
-      # nginx 在 1.29.4 才修好（SSL: compatibility with OpenSSL 4.0）。
-      # 稳定分支目前仍是 1.28.x，会直接编译失败，这里给老版本打补丁。
-      # 资料来源：https://docs.openssl.org/master/man7/ossl-guide-migration/
+      # OpenSSL 4.0 兼容补丁（与原来一致）
       # ------------------------------------------------------------------
       - name: 适配 OpenSSL 4.0（按需打补丁）
         env:
@@ -149,7 +146,6 @@ jobs:
           SRC="nginx-${V}/src/event/ngx_event_openssl_stapling.c"
           MARK="patch-openssl40"
 
-          # 已经用 ASN1_STRING_length 访问器了（>= 1.29.4）就不用动
           if grep -q "ASN1_STRING_length(serial)" "$SRC"; then
             echo "nginx ${V} 原生兼容 OpenSSL 4.0，跳过补丁"
             exit 0
@@ -157,21 +153,14 @@ jobs:
 
           echo "nginx ${V} 使用 ASN1_INTEGER 内部成员，应用 OpenSSL 4.0 兼容补丁"
 
-          # 所有替换都写成独立的正则（先访问器符号、后成员名），
-          # 否则 sed 是顺序执行的，第一条把 serial->length 改掉之后，
-          # 第二条里 "serial->data, serial->length" 就再也匹配不上了。
           python3 - "$SRC" <<'PYEOF'
           import re, sys
           path = sys.argv[1]
           src = open(path, encoding="utf-8").read()
 
-          # 1) ASN1_INTEGER 已不透明：成员访问 -> 访问器
           src = re.sub(r"\bserial->data\b", "ASN1_STRING_get0_data(serial)", src)
           src = re.sub(r"\bserial->length\b", "ASN1_STRING_length(serial)", src)
 
-          # 2) X509_get_subject_name()/X509_get_issuer_name() 在 4.0 返回 const，
-          #    只把「接收这些返回值的局部变量」改成 const 指针，避免 -Werror 致命。
-          #    [ \t] 而不是 \s：否则会跨行把下一个参数的星号也吃掉。
           src = re.sub(
               r"(\bX509_NAME[ \t]+)\*(name|sname|iname)[ \t]*;",
               r"\1*const \2;",
@@ -182,7 +171,6 @@ jobs:
           print("patched:", path)
           PYEOF
 
-          # 补丁点没全部替换到就失败，避免带着不完整修改继续编下去
           if grep -n "serial->length\|serial->data" "$SRC"; then
             echo "::error::ASN1_INTEGER 补丁未完全生效，上面是剩余引用"
             exit 1
@@ -200,12 +188,11 @@ jobs:
           test -x "nginx-${V}/configure" || { echo "::error::nginx-${V}/configure 不存在"; exit 1; }
 
       # ------------------------------------------------------------------
-      # 4. OpenSSL 装进工作区（不需要 sudo，缓存能正常还原和命中）
-      #    key 带上版本号，OpenSSL 出新版会自动重建而不是永远吃旧缓存
+      # 4. OpenSSL 编译（与原来一致）
       # ------------------------------------------------------------------
       - name: 缓存 OpenSSL 产物
         id: cache-openssl
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: openssl-prefix
           key: ${{ runner.os }}-openssl-${{ steps.ver.outputs.openssl }}-static-v4
@@ -217,9 +204,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 只校验「必然存在」的锚点符号。
-          # 不再硬编码老版本 HEADERS 里的函数名：OpenSSL 4.x 已经不再把这些
-          # 新版本头文件里看不到的兼容符号导出给外部程序，那些符号 nginx 用不到。
           REQUIRED_SYMS=(SSL_new SSL_CTX_new OPENSSL_init_ssl EVP_DigestInit_ex)
 
           check_prefix() {
@@ -241,7 +225,6 @@ jobs:
             exit 0
           fi
 
-          # 缓存缺失 / 损坏 / 符号不全，一律从头重编
           rm -rf "${OPENSSL_PREFIX}" openssl-src openssl.tar.gz
           mkdir -p openssl-src
           echo "下载 ${OSSL_TAG}"
@@ -251,9 +234,6 @@ jobs:
           rm -f openssl.tar.gz
           cd openssl-src
 
-          # 关键：不要再加 no-deprecated。
-          # nginx 仍在调用 X509_check_host、ASN1_STRING_length 这类接口，
-          # 库一旦把它们裁掉，链接阶段就是 undefined reference。
           ./config \
             --prefix="${OPENSSL_PREFIX}" \
             --openssldir="${OPENSSL_PREFIX}" \
@@ -279,8 +259,6 @@ jobs:
       - name: 快速链接探测
         run: |
           set -euo pipefail
-          # 只验证「头文件和静态库是配套的、链接器能找到它们」，
-          # 不硬编码任何版本相关的 API 名字。
           cat > /tmp/probe.c <<'PROBE'
           #include <openssl/ssl.h>
           #include <openssl/evp.h>
@@ -311,9 +289,7 @@ jobs:
           fi
 
       # ------------------------------------------------------------------
-      # 5. 编译 Nginx
-      #    - 去掉 -Werror 必须在 ./configure 之前，否则 patch 生效不了
-      #    - HTTP/3 采用「能开就开，开不了自动退回 HTTP/2」
+      # 5. 编译 Nginx（与原来一致）
       # ------------------------------------------------------------------
       - name: 配置并编译 Nginx
         id: nginx-build
@@ -324,7 +300,6 @@ jobs:
           set -euo pipefail
           cd "nginx-${V}"
 
-          # nginx 默认给 gcc 加 -Werror，新版 gcc 容易直接把构建打死
           sed -i 's/-Werror//g' auto/cc/gcc
 
           CC_OPT="-I${OPENSSL_PREFIX}/include -Wno-error=implicit-function-declaration"
@@ -386,7 +361,7 @@ jobs:
           echo "HTTP/3 enabled: ${HTTP3_ENABLED}"
 
       # ------------------------------------------------------------------
-      # 6. 验证：静态链接情况 + 配置语法自检
+      # 6. 验证
       # ------------------------------------------------------------------
       - name: 测试 Nginx 二进制
         env:
@@ -435,7 +410,10 @@ jobs:
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "OpenSSL 版本: ${VER}"
 
-      - name: 打包
+      # ------------------------------------------------------------------
+      # 7. 打包：tar.gz + deb + rpm（nFPM 配置全部内联在本步骤）
+      # ------------------------------------------------------------------
+      - name: 打包 tar.gz 与 deb/rpm
         env:
           V: ${{ steps.ver.outputs.nginx }}
           OSSL_VER: ${{ steps.ossl.outputs.version }}
@@ -456,7 +434,6 @@ jobs:
           #!/bin/bash
           set -e
           NGINX_HOME="/usr/local/nginx"
-          # 纯静态构建时这行无副作用；将来若改 shared 构建，靠它找到 libssl/libcrypto
           export LD_LIBRARY_PATH="/usr/local/openssl-pqc/lib:${LD_LIBRARY_PATH}"
           for dir in logs client_body_temp proxy_temp fastcgi_temp uwsgi_temp scgi_temp; do
               [ -d "${NGINX_HOME}/${dir}" ] || mkdir -p "${NGINX_HOME}/${dir}"
@@ -465,6 +442,7 @@ jobs:
           STARTSH
           chmod +x nginx-pqc/start-nginx.sh
 
+          # BUILD-INFO
           {
             echo "Nginx:      ${V}"
             echo "OpenSSL:    ${OSSL_VER}"
@@ -480,18 +458,84 @@ jobs:
             echo "nginx -V:"
             "nginx-${V}/objs/nginx" -V 2>&1
           } > nginx-pqc/BUILD-INFO
+          cp nginx-pqc/BUILD-INFO nginx-pqc/usr/local/nginx/BUILD-INFO
 
+          # tar.gz
           tar -czf nginx-pqc-linux-amd64.tar.gz nginx-pqc/
           sha256sum nginx-pqc-linux-amd64.tar.gz > nginx-pqc-linux-amd64.tar.gz.sha256
+
+          # ---- 内联 nFPM 配置 ----
+          export NFPM_VERSION="${V}-${OSSL_VER}"
+          cat > nfpm.generated.yaml <<'NFPMEOF'
+          name: nginx-pqc
+          arch: amd64
+          platform: linux
+          version: ${NFPM_VERSION}
+          section: web
+          priority: optional
+          maintainer: nginx-pqc-builder
+          description: |
+            Nginx built with Post-Quantum OpenSSL
+          vendor: nginx-pqc
+          homepage: https://github.com/nginx/nginx
+          contents:
+            - src: nginx-pqc/usr/local/nginx/nginx
+              dst: /usr/local/nginx/nginx
+              file_info:
+                mode: 0755
+            - src: nginx-pqc/usr/local/nginx/conf
+              dst: /usr/local/nginx/conf
+              type: tree
+            - src: nginx-pqc/usr/local/nginx/BUILD-INFO
+              dst: /usr/local/nginx/BUILD-INFO
+            - src: nginx-pqc/start-nginx.sh
+              dst: /usr/local/bin/start-nginx
+              file_info:
+                mode: 0755
+            - dst: /usr/local/nginx/logs
+              type: dir
+              file_info:
+                mode: 0755
+            - dst: /usr/local/nginx/client_body_temp
+              type: dir
+              file_info:
+                mode: 0755
+            - dst: /usr/local/nginx/proxy_temp
+              type: dir
+              file_info:
+                mode: 0755
+            - dst: /usr/local/nginx/fastcgi_temp
+              type: dir
+              file_info:
+                mode: 0755
+            - dst: /usr/local/nginx/uwsgi_temp
+              type: dir
+              file_info:
+                mode: 0755
+            - dst: /usr/local/nginx/scgi_temp
+              type: dir
+              file_info:
+                mode: 0755
+          NFPMEOF
+
+          # nFPM 需要环境变量展开，用 envsubst 生成最终配置
+          envsubst < nfpm.generated.yaml > nfpm.yaml || cp nfpm.generated.yaml nfpm.yaml
+
+          nfpm package -f nfpm.yaml -p deb -t .
+          nfpm package -f nfpm.yaml -p rpm -t .
+
+          ls -lh *.deb *.rpm
           cat nginx-pqc/BUILD-INFO
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nginx-pqc-linux-amd64
           path: |
             nginx-pqc-linux-amd64.tar.gz
             nginx-pqc-linux-amd64.tar.gz.sha256
+            *.deb
+            *.rpm
           retention-days: 30
 
       - name: 检查 Release 是否已存在
@@ -528,15 +572,28 @@ jobs:
             | HTTP/3 | ${{ steps.nginx-build.outputs.http3 }} |
             | 平台 | Linux AMD64 |
 
+            提供三种安装包：
+
+            - `nginx-pqc-linux-amd64.tar.gz`（免安装，解压即用）
+            - `*.deb`（Debian/Ubuntu，`sudo dpkg -i`）
+            - `*.rpm`（RHEL/CentOS/Fedora，`sudo rpm -i` 或 `sudo dnf install`）
+
             使用方式：
 
                 tar -xzf nginx-pqc-linux-amd64.tar.gz
                 cd nginx-pqc && ./start-nginx.sh
 
+            或：
+
+                sudo dpkg -i nginx-pqc_*.deb
+                sudo systemctl start nginx-pqc   # 若启用了 service
+
             校验完整性：sha256sum -c nginx-pqc-linux-amd64.tar.gz.sha256
           files: |
             nginx-pqc-linux-amd64.tar.gz
             nginx-pqc-linux-amd64.tar.gz.sha256
+            *.deb
+            *.rpm
           draft: false
           prerelease: true
         env:
