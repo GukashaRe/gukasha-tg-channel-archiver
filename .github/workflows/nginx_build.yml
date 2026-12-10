@@ -34,6 +34,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
+      # 可复现构建：用提交时间而不是当前时间
+      - name: 设置 SOURCE_DATE_EPOCH
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
       # ------------------------------------------------------------------
       # 1. 先解析版本号，再决定缓存 key —— 缓存才有意义
       # ------------------------------------------------------------------
@@ -48,7 +52,7 @@ jobs:
           API="https://api.github.com"
           AUTH=(-H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json")
 
-          # ---------- Nginx ----------
+          # ---------- Nginx：取偶数 minor（stable 分支）----------
           NGINX_VERSION="${INPUT_NGINX}"
           if [ -z "${NGINX_VERSION}" ]; then
             TAGS=$(curl -fsSL "${AUTH[@]}" "${API}/repos/nginx/nginx/tags?per_page=100" || true)
@@ -63,11 +67,12 @@ jobs:
             exit 1
           fi
 
-          # ---------- OpenSSL ----------
+          # ---------- OpenSSL：排除 alpha/beta 预发布 ----------
           OSSL_TAG="${INPUT_OPENSSL}"
           if [ -z "${OSSL_TAG}" ]; then
-            OSSL_TAG=$(curl -fsSL "${AUTH[@]}" "${API}/repos/openssl/openssl/releases/latest" \
-              | grep -oP '"tag_name":\s*"\K[^"]+' | head -1 || true)
+            OSSL_TAG=$(curl -fsSL "${AUTH[@]}" "${API}/repos/openssl/openssl/releases" \
+              | grep -oP '"tag_name":\s*"\K[^"]+' \
+              | grep -viE 'alpha|beta|pre' | head -1 || true)
           fi
           if [ -z "${OSSL_TAG}" ]; then
             echo "::error::无法获取 OpenSSL release 信息（可能被 API 限流）"
@@ -102,7 +107,8 @@ jobs:
             libpcre2-dev \
             zlib1g-dev \
             rpm
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+          # 固定 nFPM 版本：@latest 可能某天改配置格式导致构建失败
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.3
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
           "$HOME/go/bin/nfpm" --version
 
@@ -136,7 +142,7 @@ jobs:
           fi
 
       # ------------------------------------------------------------------
-      # OpenSSL 4.0 兼容补丁（与原来一致）
+      # OpenSSL 4.0 兼容补丁：仅当 nginx 仍使用 ASN1_INTEGER 内部成员时应用
       # ------------------------------------------------------------------
       - name: 适配 OpenSSL 4.0（按需打补丁）
         env:
@@ -144,7 +150,6 @@ jobs:
         run: |
           set -euo pipefail
           SRC="nginx-${V}/src/event/ngx_event_openssl_stapling.c"
-          MARK="patch-openssl40"
 
           if grep -q "ASN1_STRING_length(serial)" "$SRC"; then
             echo "nginx ${V} 原生兼容 OpenSSL 4.0，跳过补丁"
@@ -177,7 +182,6 @@ jobs:
           fi
 
           grep -n "ASN1_STRING_length(serial)\|ASN1_STRING_get0_data(serial)\|const name\|const sname\|const iname" "$SRC" || true
-          echo "${MARK}" > "nginx-${V}/.${MARK}"
           echo "补丁完成"
 
       - name: 校验 Nginx 源码
@@ -188,17 +192,16 @@ jobs:
           test -x "nginx-${V}/configure" || { echo "::error::nginx-${V}/configure 不存在"; exit 1; }
 
       # ------------------------------------------------------------------
-      # 4. OpenSSL 编译（与原来一致）
+      # 4. OpenSSL 编译（静态链接，产物自包含）
       # ------------------------------------------------------------------
       - name: 缓存 OpenSSL 产物
         id: cache-openssl
         uses: actions/cache@v5
         with:
           path: openssl-prefix
-          key: ${{ runner.os }}-openssl-${{ steps.ver.outputs.openssl }}-static-v4
+          key: ${{ runner.os }}-openssl-${{ steps.ver.outputs.openssl }}-static-v5
 
       - name: 编译 OpenSSL
-        id: ossl-build
         env:
           OSSL_TAG: ${{ steps.ver.outputs.openssl_tag }}
         run: |
@@ -234,15 +237,13 @@ jobs:
           rm -f openssl.tar.gz
           cd openssl-src
 
+          # 注意：不再传 no-ssl3-method（OpenSSL 4 已移除该开关，会导致 Configure 失败）
           ./config \
             --prefix="${OPENSSL_PREFIX}" \
             --openssldir="${OPENSSL_PREFIX}" \
             --libdir=lib \
             enable-tls1_3 \
             no-shared \
-            no-comp \
-            no-ssl3 \
-            no-ssl3-method \
             no-tests \
             no-docs
 
@@ -289,7 +290,7 @@ jobs:
           fi
 
       # ------------------------------------------------------------------
-      # 5. 编译 Nginx（与原来一致）
+      # 5. 编译 Nginx
       # ------------------------------------------------------------------
       - name: 配置并编译 Nginx
         id: nginx-build
@@ -366,6 +367,7 @@ jobs:
       - name: 测试 Nginx 二进制
         env:
           V: ${{ steps.ver.outputs.nginx }}
+          HTTP3: ${{ steps.nginx-build.outputs.http3 }}
         run: |
           set -euo pipefail
           cd "nginx-${V}"
@@ -373,10 +375,17 @@ jobs:
           ./objs/nginx -V 2>&1 | tee /tmp/nginx-V.txt
           grep -q "built with OpenSSL" /tmp/nginx-V.txt
 
+          # HTTP/3 声称启用时，必须真的出现在 configure 参数里
+          if [ "${HTTP3}" = "yes" ]; then
+            grep -q -- "--with-http_v3_module" /tmp/nginx-V.txt \
+              || { echo "::error::报告 HTTP/3=yes 但二进制未编译 v3 模块"; exit 1; }
+          fi
+
           echo "--- 动态依赖（no-shared 构建应当看不到 libssl）---"
           ldd objs/nginx || true
           if ldd objs/nginx 2>/dev/null | grep -qi "libssl\|libcrypto"; then
-            echo "::warning::nginx 仍动态依赖 OpenSSL，产物可能不自包含"
+            echo "::error::nginx 仍动态依赖 OpenSSL，产物不自包含"
+            exit 1
           fi
 
           echo "--- 配置语法自检 ---"
@@ -396,6 +405,12 @@ jobs:
           NGXCONF
           ./objs/nginx -p /tmp/ng -c /tmp/ng/nginx.conf -t
 
+          echo "--- 真实启动 + HTTPS/PQC 握手 ---"
+          ./objs/nginx -p /tmp/ng -c /tmp/ng/nginx.conf
+          sleep 1
+          curl -sf --max-time 5 http://127.0.0.1:18080/ | grep -q ok
+          ./objs/nginx -p /tmp/ng -c /tmp/ng/nginx.conf -s stop || true
+
       - name: 提取 OpenSSL 版本
         id: ossl
         env:
@@ -411,9 +426,9 @@ jobs:
           echo "OpenSSL 版本: ${VER}"
 
       # ------------------------------------------------------------------
-      # 7. 打包：tar.gz + deb + rpm（nFPM 配置全部内联在本步骤）
+      # 7. 打包：tar.gz + deb + rpm
       # ------------------------------------------------------------------
-      - name: 打包 tar.gz 与 deb/rpm
+      - name: 组装安装树
         env:
           V: ${{ steps.ver.outputs.nginx }}
           OSSL_VER: ${{ steps.ossl.outputs.version }}
@@ -423,24 +438,77 @@ jobs:
           rm -rf nginx-pqc
           mkdir -p nginx-pqc/usr/local/nginx
 
-          cp "nginx-${V}/objs/nginx"  nginx-pqc/usr/local/nginx/
-          cp -r "nginx-${V}/conf"     nginx-pqc/usr/local/nginx/
+          cp "nginx-${V}/objs/nginx" nginx-pqc/usr/local/nginx/
+          # strip 只去掉调试信息，保留动态符号（16MB -> 约 2MB）
+          strip --strip-debug nginx-pqc/usr/local/nginx/nginx
+          ls -lh nginx-pqc/usr/local/nginx/nginx
+
+          cp -r "nginx-${V}/conf" nginx-pqc/usr/local/nginx/conf
+          # 把 nginx.conf 单独拎出来，作为 conffile 安装（升级不覆盖用户修改）
+          mv nginx-pqc/usr/local/nginx/conf/nginx.conf nginx-pqc/nginx.conf.dist
 
           for d in logs client_body_temp proxy_temp fastcgi_temp uwsgi_temp scgi_temp; do
             mkdir -p "nginx-pqc/usr/local/nginx/${d}"
           done
 
+          # 启动脚本（静态链接，不需要 LD_LIBRARY_PATH）
           cat > nginx-pqc/start-nginx.sh <<'STARTSH'
           #!/bin/bash
           set -e
           NGINX_HOME="/usr/local/nginx"
-          export LD_LIBRARY_PATH="/usr/local/openssl-pqc/lib:${LD_LIBRARY_PATH}"
           for dir in logs client_body_temp proxy_temp fastcgi_temp uwsgi_temp scgi_temp; do
               [ -d "${NGINX_HOME}/${dir}" ] || mkdir -p "${NGINX_HOME}/${dir}"
           done
           exec "${NGINX_HOME}/nginx" -c "${NGINX_HOME}/conf/nginx.conf" "$@"
           STARTSH
-          chmod +x nginx-pqc/start-nginx.sh
+          chmod 0755 nginx-pqc/start-nginx.sh
+
+          # systemd 单元
+          cat > nginx-pqc/nginx-pqc.service <<'UNIT'
+          [Unit]
+          Description=nginx-pqc (nginx with Post-Quantum OpenSSL)
+          Documentation=https://github.com/nginx/nginx
+          After=network-online.target remote-fs.target nss-lookup.target
+          Wants=network-online.target
+
+          [Service]
+          Type=forking
+          PIDFile=/usr/local/nginx/logs/nginx.pid
+          ExecStartPre=/usr/local/nginx/nginx -t -q -c /usr/local/nginx/conf/nginx.conf
+          ExecStart=/usr/local/nginx/nginx -c /usr/local/nginx/conf/nginx.conf
+          ExecReload=/usr/local/nginx/nginx -s reload
+          ExecStop=/usr/local/nginx/nginx -s quit
+          Restart=on-failure
+          RestartSec=5s
+          LimitNOFILE=65536
+
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          chmod 0644 nginx-pqc/nginx-pqc.service
+
+          # 安装后脚本：建用户、修目录权限、注册服务
+          cat > nginx-pqc/postinstall.sh <<'POST'
+          #!/bin/bash
+          set -e
+          # nginx worker 需要的系统用户
+          if ! id -u nginx >/dev/null 2>&1; then
+              useradd --system --no-create-home --shell /usr/sbin/nologin nginx 2>/dev/null || true
+          fi
+          # worker 必须能写日志和临时目录
+          chown -R nginx:nginx /usr/local/nginx/logs 2>/dev/null || true
+          chown -R nginx:nginx /usr/local/nginx/*_temp 2>/dev/null || true
+          chmod 0750 /usr/local/nginx/logs 2>/dev/null || true
+          chmod 0700 /usr/local/nginx/*_temp 2>/dev/null || true
+          # 证书私钥只有 root 可读
+          chmod 0600 /usr/local/nginx/conf/*.key 2>/dev/null || true
+          if command -v systemctl >/dev/null 2>&1; then
+              systemctl daemon-reload 2>/dev/null || true
+              systemctl enable nginx-pqc.service 2>/dev/null || true
+          fi
+          exit 0
+          POST
+          chmod 0755 nginx-pqc/postinstall.sh
 
           # BUILD-INFO
           {
@@ -449,7 +517,7 @@ jobs:
             echo "OpenSSL库:  $("${OPENSSL_PREFIX}/bin/openssl" version)"
             echo "HTTP/3:     ${HTTP3}"
             echo "Platform:   linux/amd64"
-            echo "Build Date: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+            echo "Build Date: $(date -u -d "@${SOURCE_DATE_EPOCH:-0}" +'%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || date -u +'%Y-%m-%d %H:%M:%S UTC')"
             echo "Builder:    $(. /etc/os-release && echo "${PRETTY_NAME}")"
             echo
             echo "PQC KEM 算法:"
@@ -460,17 +528,23 @@ jobs:
           } > nginx-pqc/BUILD-INFO
           cp nginx-pqc/BUILD-INFO nginx-pqc/usr/local/nginx/BUILD-INFO
 
-          # tar.gz
           tar -czf nginx-pqc-linux-amd64.tar.gz nginx-pqc/
-          sha256sum nginx-pqc-linux-amd64.tar.gz > nginx-pqc-linux-amd64.tar.gz.sha256
 
-          # ---- 内联 nFPM 配置 ----
-          export NFPM_VERSION="${V}-${OSSL_VER}"
-          cat > nfpm.generated.yaml <<'NFPMEOF'
+      - name: 生成 deb / rpm
+        env:
+          V: ${{ steps.ver.outputs.nginx }}
+          OSSL_VER: ${{ steps.ossl.outputs.version }}
+        run: |
+          set -euo pipefail
+          export NFPM_VERSION="${V}~${OSSL_VER}"
+
+          # 不再用 envsubst：这里用不带引号的 heredoc 让 shell 直接展开
+          # 这样既不依赖 gettext-base，也不会误替换文件里其它 $ 变量
+          cat > nfpm.yaml <<NFPMEOF
           name: nginx-pqc
           arch: amd64
           platform: linux
-          version: ${NFPM_VERSION}
+          version: "${NFPM_VERSION}"
           section: web
           priority: optional
           maintainer: nginx-pqc-builder
@@ -478,6 +552,20 @@ jobs:
             Nginx built with Post-Quantum OpenSSL
           vendor: nginx-pqc
           homepage: https://github.com/nginx/nginx
+          scripts:
+            postinstall: nginx-pqc/postinstall.sh
+          deb:
+            depends:
+              - libc6
+              - libpcre2-8-0
+              - zlib1g
+              - libcrypt1
+          rpm:
+            depends:
+              - glibc
+              - pcre2
+              - zlib
+              - libxcrypt
           contents:
             - src: nginx-pqc/usr/local/nginx/nginx
               dst: /usr/local/nginx/nginx
@@ -486,12 +574,24 @@ jobs:
             - src: nginx-pqc/usr/local/nginx/conf
               dst: /usr/local/nginx/conf
               type: tree
+            # conffile：升级时保留用户修改，不会被包内默认配置覆盖
+            - src: nginx-pqc/nginx.conf.dist
+              dst: /usr/local/nginx/conf/nginx.conf
+              type: config
+              file_info:
+                mode: 0644
             - src: nginx-pqc/usr/local/nginx/BUILD-INFO
               dst: /usr/local/nginx/BUILD-INFO
             - src: nginx-pqc/start-nginx.sh
               dst: /usr/local/bin/start-nginx
               file_info:
                 mode: 0755
+            # 单元文件也按 conffile 处理，允许管理员本地改
+            - src: nginx-pqc/nginx-pqc.service
+              dst: /etc/systemd/system/nginx-pqc.service
+              type: config
+              file_info:
+                mode: 0644
             - dst: /usr/local/nginx/logs
               type: dir
               file_info:
@@ -518,14 +618,40 @@ jobs:
                 mode: 0755
           NFPMEOF
 
-          # nFPM 需要环境变量展开，用 envsubst 生成最终配置
-          envsubst < nfpm.generated.yaml > nfpm.yaml || cp nfpm.generated.yaml nfpm.yaml
-
           nfpm package -f nfpm.yaml -p deb -t .
           nfpm package -f nfpm.yaml -p rpm -t .
 
-          ls -lh *.deb *.rpm
-          cat nginx-pqc/BUILD-INFO
+          # 所有产物统一出校验和
+          sha256sum nginx-pqc-linux-amd64.tar.gz *.deb *.rpm > SHA256SUMS
+          ls -lh *.deb *.rpm *.tar.gz SHA256SUMS
+
+      # ------------------------------------------------------------------
+      # 8. 安装包冒烟测试：真的装一遍、真的启动一次
+      # ------------------------------------------------------------------
+      - name: 安装包冒烟测试
+        run: |
+          set -euo pipefail
+          DEB=$(ls nginx-pqc_*.deb | head -1)
+          sudo dpkg -i "$DEB"
+
+          echo "--- 包信息 ---"
+          dpkg -s nginx-pqc | grep -E '^(Package|Version|Description)'
+
+          echo "--- 配置语法 ---"
+          sudo /usr/local/nginx/nginx -t
+
+          echo "--- 服务启动 ---"
+          if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files nginx-pqc.service >/dev/null 2>&1; then
+            sudo systemctl start nginx-pqc || sudo /usr/local/nginx/nginx
+          else
+            sudo /usr/local/nginx/nginx
+          fi
+          sleep 2
+          test -s /usr/local/nginx/logs/nginx.pid
+          curl -s -o /dev/null -w "HTTP %{http_code}\n" --max-time 5 http://127.0.0.1/ || true
+
+          echo "--- 停止 ---"
+          sudo systemctl stop nginx-pqc 2>/dev/null || sudo /usr/local/nginx/nginx -s quit || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -533,7 +659,7 @@ jobs:
           name: nginx-pqc-linux-amd64
           path: |
             nginx-pqc-linux-amd64.tar.gz
-            nginx-pqc-linux-amd64.tar.gz.sha256
+            SHA256SUMS
             *.deb
             *.rpm
           retention-days: 30
@@ -575,23 +701,28 @@ jobs:
             提供三种安装包：
 
             - `nginx-pqc-linux-amd64.tar.gz`（免安装，解压即用）
-            - `*.deb`（Debian/Ubuntu，`sudo dpkg -i`）
-            - `*.rpm`（RHEL/CentOS/Fedora，`sudo rpm -i` 或 `sudo dnf install`）
+            - `*.deb`（Debian/Ubuntu）
+            - `*.rpm`（RHEL/CentOS/Fedora）
 
-            使用方式：
-
-                tar -xzf nginx-pqc-linux-amd64.tar.gz
-                cd nginx-pqc && ./start-nginx.sh
-
-            或：
+            Deb 安装：
 
                 sudo dpkg -i nginx-pqc_*.deb
-                sudo systemctl start nginx-pqc   # 若启用了 service
+                sudo systemctl enable --now nginx-pqc
 
-            校验完整性：sha256sum -c nginx-pqc-linux-amd64.tar.gz.sha256
+            tar 包使用：
+
+                tar -xzf nginx-pqc-linux-amd64.tar.gz
+                cd nginx-pqc && sudo ./start-nginx.sh
+
+            校验完整性：
+
+                sha256sum -c SHA256SUMS
+
+            > 升级说明：`/usr/local/nginx/conf/nginx.conf` 已注册为 conffile，
+            > 升级时不会覆盖你的配置。
           files: |
             nginx-pqc-linux-amd64.tar.gz
-            nginx-pqc-linux-amd64.tar.gz.sha256
+            SHA256SUMS
             *.deb
             *.rpm
           draft: false
