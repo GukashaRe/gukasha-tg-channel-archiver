@@ -801,7 +801,9 @@ jobs:
           # 不用 systemd/daemon 模式：在容器/runner 里直接前台启动更可靠、错误也能看到。
           # 用独立端口 + 独立临时目录，避免和系统已有的 80 端口冲突。
           sudo mkdir -p /tmp/ngx-smoke/logs
+          sudo chown -R nginx:nginx /tmp/ngx-smoke
           sudo tee /tmp/ngx-smoke/nginx.conf >/dev/null <<'NGXCONF'
+          user nginx;
           worker_processes 1;
           error_log /tmp/ngx-smoke/logs/error.log info;
           pid /tmp/ngx-smoke/nginx.pid;
