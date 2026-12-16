@@ -706,18 +706,19 @@ jobs:
           homepage: https://github.com/nginx/nginx
           scripts:
             postinstall: nginx-pqc/postinstall.sh
-          deb:
-            depends:
-              - libc6
-              - libpcre2-8-0
-              - zlib1g
-              - libcrypt1
-          rpm:
-            depends:
-              - glibc
-              - pcre2
-              - zlib
-              - libxcrypt
+          # nFPM v2 的 depends 在顶层，deb/rpm 各自差异用 overrides 指定
+          depends:
+            - libc6
+            - libpcre2-8-0
+            - zlib1g
+            - libcrypt1
+          overrides:
+            rpm:
+              depends:
+                - glibc
+                - pcre2
+                - zlib
+                - libxcrypt
           contents:
             - src: nginx-pqc/usr/local/nginx/nginx
               dst: /usr/local/nginx/nginx
