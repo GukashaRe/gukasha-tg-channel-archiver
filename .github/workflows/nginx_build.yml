@@ -197,12 +197,13 @@ jobs:
           set -euo pipefail
           SRC="nginx-${V}/src/event/ngx_event_openssl_stapling.c"
 
-          if grep -q "ASN1_STRING_length(serial)" "$SRC"; then
+          # 已经是新式访问器 / 新式 const 声明（nginx >= 1.29.4 原生兼容）就跳过
+          if ! grep -q "serial->length\|serial->data" "$SRC"; then
             echo "nginx ${V} 原生兼容 OpenSSL 4.0，跳过补丁"
             exit 0
           fi
 
-          echo "nginx ${V} 使用 ASN1_INTEGER 内部成员，应用 OpenSSL 4.0 兼容补丁"
+          echo "nginx ${V} 仍使用 ASN1_INTEGER 内部成员，应用 OpenSSL 4.0 兼容补丁"
 
           python3 - "$SRC" <<'PYEOF'
           import re, sys
@@ -212,9 +213,20 @@ jobs:
           src = re.sub(r"\bserial->data\b", "ASN1_STRING_get0_data(serial)", src)
           src = re.sub(r"\bserial->length\b", "ASN1_STRING_length(serial)", src)
 
+          # OpenSSL 4.0 把 X509_get_*_name() 的返回类型改成了 const X509_NAME*，
+          # 局部指针变量本身还要能重新赋值，所以必须写成 "const X509_NAME *name;"。
+          # 写成 "X509_NAME *const name;" 会让指针变量本身只读，
+          # 赋值时会报 assignment of read-only variable。
           src = re.sub(
-              r"(\bX509_NAME[ \t]+)\*(name|sname|iname)[ \t]*;",
-              r"\1*const \2;",
+              r"(^[ \t]*)X509_NAME([ \t]+)\*\s*(name|sname|iname)\b",
+              r"\1const X509_NAME\2*\3",
+              src,
+              flags=re.M,
+          )
+          # 同一行第二个变量：如 "const X509_NAME *name, *sname;"，把 ", *sname" 也补上 const 语义
+          src = re.sub(
+              r"(const X509_NAME[^;\n]*?),([ \t]*)\*(name|sname|iname)\b",
+              r"\1,\2const X509_NAME *\3",
               src,
           )
 
@@ -730,6 +742,145 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # ------------------------------------------------------------------
+      # 9. 自动抓取本次 nginx / OpenSSL 的更新内容，写入 Release 下载页
+      # ------------------------------------------------------------------
+      - name: 获取本次 nginx / OpenSSL 更新内容
+        id: notes
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.rel.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NGINX_VER: ${{ steps.ver.outputs.nginx }}
+          NGINX_BRANCH_NAME: ${{ steps.ver.outputs.branch_name }}
+          OSSL_VER: ${{ steps.ossl.outputs.version }}
+          OSSL_TAG: ${{ steps.ver.outputs.openssl_tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, os, re, subprocess
+
+          nginx_ver = os.environ["NGINX_VER"]
+          nginx_branch = os.environ.get("NGINX_BRANCH_NAME", "")
+          ossl_ver = os.environ["OSSL_VER"]
+          ossl_tag = os.environ["OSSL_TAG"]
+
+          def gh_json(url):
+              try:
+                  out = subprocess.check_output(
+                      ["gh", "api", url], text=True, stderr=subprocess.DEVNULL
+                  )
+                  return json.loads(out)
+              except Exception:
+                  return None
+
+          def md_escape(s):
+              # 转义 Markdown 表格竖线；同时去掉可能破坏 GitHub 渲染的裸 HTML 标签
+              s = re.sub(r"<(?!/?(a|b|i|code|br)\b)[^>]*>", "", s)
+              return s.replace("|", "\\|").strip()
+
+          # ---- Nginx：优先用 GitHub Release 的 What's Changed，缺失时兜底 CHANGES ----
+          nginx_section = "（未能自动获取，请查看 https://nginx.org/en/CHANGES）"
+          rel = gh_json(f"repos/nginx/nginx/releases/tags/release-{nginx_ver}")
+          if isinstance(rel, dict) and rel.get("body"):
+              body = rel["body"]
+              items = []
+              # 1) 优先 "## What's Changed"（按 PR 列出的变更，信息量最大）
+              m = re.search(r"##\s*What.?s Changed\s*\n(.*?)(?:\n##|\n\*\*Full Changelog|$)", body, re.S)
+              if m:
+                  items = [l.strip() for l in m.group(1).splitlines() if l.strip().startswith(("*", "-"))]
+              # 2) 没有就退到正文开头那句发布说明（如 "stable version has been released, with …"）
+              if not items:
+                  first = body.strip().split("\n\n")[0].strip()
+                  if first:
+                      items = [first]
+              if items:
+                  cleaned = [x.lstrip("*+- ").strip() for x in items]
+                  nginx_section = "\n".join(f"- {md_escape(x)}" for x in cleaned[:30])
+                  if len(items) > 30:
+                      nginx_section += f"\n- ...（共 {len(items)} 项，完整列表见 GitHub Release）"
+          if nginx_section.startswith("（未能"):
+              # 再兜底一次：nginx.org 的 CHANGES 文件，取该版本段落
+              try:
+                  html = subprocess.check_output(
+                      ["curl", "-fsSL", f"https://nginx.org/en/CHANGES-{nginx_ver.rsplit('.',1)[0]}"],
+                      text=True,
+                  )
+                  text = re.sub(r"<[^>]+>", "", html)
+                  pat = re.compile(rf"Changes with nginx {re.escape(nginx_ver)}.*?(?=Changes with nginx |\Z)", re.S)
+                  seg = pat.search(text)
+                  if seg:
+                      # nginx CHANGES 每条以 "    *) ..." 开头，续行缩进对齐
+                      entries = []
+                      for line in seg.group(0).splitlines():
+                          if re.match(r"^\s*\*\)\s*", line):
+                              entries.append(line.split("*)", 1)[1].strip())
+                          elif line.startswith(" ") and entries and line.strip():
+                              entries[-1] += " " + line.strip()
+                      bullets = [e for e in entries if e]
+                      if bullets:
+                          # 去掉开头的标题行（Changes with nginx ...），保留每条变更
+                          nginx_section = "\n".join(f"- {md_escape(x)}" for x in bullets[:40])
+              except Exception:
+                  pass
+
+          # ---- OpenSSL：GitHub Release notes 本身就是逐条 bug fix ----
+          ossl_section = "（未能自动获取，请查看 https://github.com/openssl/openssl/releases）"
+          rel = gh_json(f"repos/openssl/openssl/releases/tags/{ossl_tag}")
+          if isinstance(rel, dict) and rel.get("body"):
+              body = rel["body"]
+              # 只取 "This release incorporates ..." 之后的 * / - 列表。
+              # OpenSSL 的条目经常跨多行，要把续行拼回去；
+              # 末尾的 [CVE-xxx]: https://... 是链接定义，不能混进最后一条。
+              bullets = []
+              in_list = False
+              for l in body.splitlines():
+                  s = l.strip()
+                  if s.startswith(("* ", "- ")):
+                      in_list = True
+                      bullets.append(s[2:].strip())
+                  elif re.match(r"^\[[A-Z0-9-]+\]:\s*\S+$", s):
+                      # 链接定义行，结束列表
+                      in_list = False
+                  elif in_list and s:
+                      bullets[-1] += " " + s
+              if not bullets:
+                  first = body.strip().split("\n\n")[0].strip()
+                  if first:
+                      bullets = [first]
+              if bullets:
+                  # 规整成单行 Markdown 列表
+                  norm = []
+                  for b in bullets:
+                      b = re.sub(r"\s+", " ", b).strip()
+                      # 保留 "([CVE-xxx])" 原文，不破坏 Markdown 链接写法
+                      norm.append(f"- {md_escape(b)}")
+                  ossl_section = "\n".join(norm[:60])
+                  if len(norm) > 60:
+                      ossl_section += f"\n- ...（共 {len(norm)} 项，完整列表见 GitHub Release）"
+
+          delta = (
+              "\n## 🆕 本次更新内容\n\n"
+              f"### Nginx {nginx_ver}（{nginx_branch}）\n\n"
+              f"{nginx_section}\n\n"
+              f"### OpenSSL {ossl_ver}\n\n"
+              f"{ossl_section}\n"
+          )
+          with open("RELEASE_NGINX_NOTES.md", "w", encoding="utf-8") as f:
+              f.write(delta)
+          print(delta[:1500])
+          PYEOF
+
+      - name: 合并到 Release 正文
+        uses: actions/github-script@v7
+        env:
+          NOTES_FILE: RELEASE_NGINX_NOTES.md
+        with:
+          script: |
+            const fs = require("fs");
+            const notes = fs.readFileSync(process.env.NOTES_FILE, "utf8");
+            const cur = process.env.RELEASE_BODY || "";
+            core.setOutput("editor", `${cur}\n${notes}`);
+
       - name: Create GitHub Release
         if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.rel.outputs.exists == 'false'
         uses: softprops/action-gh-release@v2
@@ -769,6 +920,8 @@ jobs:
 
             > 升级说明：`/usr/local/nginx/conf/nginx.conf` 已注册为 conffile，
             > 升级时不会覆盖你的配置。
+
+            ${{ steps.notes.outputs.editor }}
           files: |
             nginx-pqc-linux-amd64.tar.gz
             SHA256SUMS
@@ -778,3 +931,4 @@ jobs:
           prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
