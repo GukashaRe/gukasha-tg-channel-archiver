@@ -3,6 +3,11 @@ name: Build Nginx with Post-Quantum OpenSSL
 on:
   workflow_dispatch:
     inputs:
+      force_rebuild:
+        description: '即使该版本 Release 已存在也强制重新构建发布'
+        required: false
+        type: boolean
+        default: false
       nginx_branch:
         description: 'Nginx 分支：stable=稳定版（偶数次版本），mainline=主线版（奇数次版本）'
         required: false
@@ -34,7 +39,70 @@ env:
   NGINX_PREFIX: /usr/local/nginx
 
 jobs:
+  # 先轻量检查：目标 Release 是否已经存在（避免每半月空跑一次完整编译）
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+      nginx: ${{ steps.ver.outputs.nginx }}
+      openssl: ${{ steps.ver.outputs.openssl }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: 解析版本号
+        id: ver
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NGINX_BRANCH: ${{ inputs.nginx_branch || 'stable' }}
+          INPUT_NGINX: ${{ inputs.nginx_version || '' }}
+          INPUT_OPENSSL: ${{ inputs.openssl_version || '' }}
+        run: |
+          set -euo pipefail
+          API="https://api.github.com"
+          AUTH=(-H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json")
+          BRANCH="${NGINX_BRANCH}"
+          if [ "${BRANCH}" = "stable" ]; then PARITY='$2 % 2 == 0'; else PARITY='$2 % 2 == 1'; fi
+          NGINX_VERSION="${INPUT_NGINX}"
+          if [ -z "${NGINX_VERSION}" ]; then
+            TAGS=$(curl -fsSL "${AUTH[@]}" "${API}/repos/nginx/nginx/tags?per_page=100" || true)
+            ALL=$(printf '%s' "${TAGS}" | grep -oP '"name":\s*"release-\K[0-9]+\.[0-9]+\.[0-9]+' | sort -uV || true)
+            NGINX_VERSION=$(printf '%s\n' "${ALL}" | awk -F. "${PARITY}" | tail -1)
+          fi
+          OSSL_TAG="${INPUT_OPENSSL}"
+          if [ -z "${OSSL_TAG}" ]; then
+            OSSL_TAG=$(curl -fsSL "${AUTH[@]}" "${API}/repos/openssl/openssl/releases" | grep -oP '"tag_name":\s*"\K[^"]+' | grep -viE 'alpha|beta|pre' | head -1 || true)
+          fi
+          case "${OSSL_TAG}" in openssl-*) ;; *) OSSL_TAG="openssl-${OSSL_TAG}" ;; esac
+          if [ -z "${NGINX_VERSION}" ]; then
+            echo "::error::未解析到 Nginx 版本（分支 ${BRANCH}）"; exit 1
+          fi
+          if [ -z "${OSSL_TAG}" ]; then
+            echo "::error::未解析到 OpenSSL release"; exit 1
+          fi
+          echo "nginx=${NGINX_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "openssl=${OSSL_TAG#openssl-}" >> "$GITHUB_OUTPUT"
+      - name: 检查是否需要构建
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NGINX: ${{ steps.ver.outputs.nginx }}
+          OSSL: ${{ steps.ver.outputs.openssl }}
+          FORCE: ${{ inputs.force_rebuild || false }}
+        run: |
+          TAG="nginx-${NGINX}-openssl-${OSSL}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if [ "${FORCE}" = "true" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"; echo "force rebuild"; exit 0
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "Release ${TAG} 已存在，跳过本次构建"; 
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: preflight
+    if: needs.preflight.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -880,6 +948,26 @@ jobs:
             const notes = fs.readFileSync(process.env.NOTES_FILE, "utf8");
             const cur = process.env.RELEASE_BODY || "";
             core.setOutput("editor", `${cur}\n${notes}`);
+
+      - name: 输出构建摘要
+        if: always()
+        env:
+          NGINX: ${{ steps.ver.outputs.nginx }}
+          BRANCH: ${{ steps.ver.outputs.branch_name }}
+          OSSL: ${{ steps.ossl.outputs.version }}
+          HTTP3: ${{ steps.nginx-build.outputs.http3 }}
+          TAG: ${{ steps.rel.outputs.tag }}
+        run: |
+          {
+            echo "### nginx-pqc 构建结果"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| Nginx | ${NGINX} (${BRANCH}) |"
+            echo "| OpenSSL | ${OSSL} |"
+            echo "| HTTP/3 | ${HTTP3} |"
+            echo "| Release tag | ${TAG} |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create GitHub Release
         if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.rel.outputs.exists == 'false'
