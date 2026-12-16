@@ -1,4 +1,14 @@
-/target
-/data
-/.idea
+# 构建产物
+nginx-*
+openssl-*
+openssl-prefix/
+nginx-pqc/
+*.deb
+*.rpm
+*.tar.gz
+SHA256SUMS
 
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
