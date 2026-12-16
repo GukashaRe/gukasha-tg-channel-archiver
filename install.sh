@@ -95,15 +95,31 @@ if [ -n "${GITHUB_TOKEN:-}" ]; then
 fi
 
 log "查询最新版本 (${REPO}, 分支: ${BRANCH})..."
+if [ "${BRANCH}" = "stable" ]; then PARITY='$2 % 2 == 0'; else PARITY='$2 % 2 == 1'; fi
+
+# 先查本仓库已发布的 Release（tag 形如 nginx-1.31.11-openssl-4.1.1），
+# 这样安装器只会挑到确实存在的构建，而不是上游刚发布、我们还没构建的版本。
+REPO_REL_TAGS=$(curl -fsSL "${AUTH[@]}" "${API}/repos/${REPO}/releases?per_page=100" 2>/dev/null \
+    | grep -oP '"tag_name":\s*"\K[^"]+' | sort -uV || true)
+
 if [ -z "${NGINX_VER}" ]; then
-    if [ "${BRANCH}" = "stable" ]; then PARITY='$2 % 2 == 0'; else PARITY='$2 % 2 == 1'; fi
-    TAGS=$(curl -fsSL "${AUTH[@]}" "${API}/repos/nginx/nginx/tags?per_page=100" 2>/dev/null || true)
-    ALL=$(printf '%s' "${TAGS}" | grep -oP '"name":\s*"release-\K[0-9]+\.[0-9]+\.[0-9]+' | sort -uV || true)
-    NGINX_VER=$(printf '%s\n' "${ALL}" | awk -F. "${PARITY}" | tail -1)
+    AVAILABLE=$(printf '%s\n' "${REPO_REL_TAGS}" | grep -oP '^nginx-\K[0-9]+\.[0-9]+\.[0-9]+' | sort -uV || true)
+    NGINX_VER=$(printf '%s\n' "${AVAILABLE}" | awk -F. "${PARITY}" | tail -1)
+    if [ -z "${NGINX_VER}" ]; then
+        echo "本仓库还没有 ${BRANCH} 分支的 Release。已有版本:" >&2
+        printf '%s\n' "${REPO_REL_TAGS}" | sed 's/^/    /' >&2 || true
+        die "可改用 --branch mainline 或手动 --nginx <版本>"
+    fi
 fi
+# 若只指定了 nginx 版本，从匹配 tag 里取对应的 OpenSSL 版本
 if [ -z "${OPENSSL_VER}" ]; then
-    OPENSSL_VER=$(curl -fsSL "${AUTH[@]}" "${API}/repos/openssl/openssl/releases" 2>/dev/null \
-        | grep -oP '"tag_name":\s*"\K[^"]+' | grep -viE 'alpha|beta|pre' | head -1 || true)
+    TAG=$(printf '%s\n' "${REPO_REL_TAGS}" | grep -E "^nginx-${NGINX_VER}-openssl-" | head -1 || true)
+    if [ -n "${TAG}" ]; then
+        OPENSSL_VER="${TAG#*-openssl-}"
+    else
+        OPENSSL_VER=$(curl -fsSL "${AUTH[@]}" "${API}/repos/openssl/openssl/releases" 2>/dev/null \
+            | grep -oP '"tag_name":\s*"\K[^"]+' | grep -viE 'alpha|beta|pre' | head -1 || true)
+    fi
 fi
 [ -n "${NGINX_VER}" ]   || die "无法获取 nginx 版本"
 [ -n "${OPENSSL_VER}" ] || die "无法获取 OpenSSL 版本"
