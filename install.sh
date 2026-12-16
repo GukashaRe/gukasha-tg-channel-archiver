@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+#
+# nginx-pqc-builder 一键下载 & 安装 / 更新脚本
+#
+# 用法:
+#   安装最新版(稳定分支):   curl -fsSL https://raw.githubusercontent.com/GukashaRe/nginx-pqc-builder/main/install.sh | sudo bash
+#   指定分支:               ... | sudo bash -s -- --branch mainline
+#   指定版本:               ... | sudo bash -s -- --nginx 1.30.9 --openssl 4.1.1
+#   更新:                   ... | sudo bash -s -- --update
+#
+# 选项:
+#   --branch <stable|mainline>   选择 nginx 分支(默认 stable)
+#   --nginx  <版本>              指定 nginx 版本
+#   --openssl <版本>             指定 OpenSSL 版本
+#   --update                     显式指定更新模式(默认就是:没有安装则安装，已安装则更新)
+#   --uninstall                  卸载已安装的包
+#   --method <deb|rpm|tar>       指定安装方式(默认自动: 有 dpkg 用 deb, 有 rpm 用 rpm, 否则 tar)
+#   --prefix <路径>              tar 方式安装路径(默认 /usr/local/nginx)
+#   --help                       显示帮助
+#
+# 环境变量:
+#   NGINX_PQC_REPO  默认 GukashaRe/nginx-pqc-builder
+#   GITHUB_TOKEN    需要访问私有时使用(可选)
+#
+set -euo pipefail
+
+REPO="${NGINX_PQC_REPO:-GukashaRe/nginx-pqc-builder}"
+BRANCH="stable"
+NGINX_VER=""
+OPENSSL_VER=""
+UPDATE=0
+UNINSTALL=0
+METHOD=""
+PREFIX=""
+
+log()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --branch)     BRANCH="${2:-}"; shift 2 ;;
+        --nginx)      NGINX_VER="${2:-}"; shift 2 ;;
+        --openssl)    OPENSSL_VER="${2:-}"; shift 2 ;;
+        --method)     METHOD="${2:-}"; shift 2 ;;
+        --prefix)     PREFIX="${2:-}"; shift 2 ;;
+        --update)     UPDATE=1; shift ;;
+        --uninstall)  UNINSTALL=1; shift ;;
+        --help|-h)    usage ;;
+        *)            die "未知参数: $1 (--help 查看帮助)" ;;
+    esac
+done
+
+# ---------- 权限检查 ----------
+if [ "$(id -u)" -ne 0 ]; then
+    die "需要 root 权限运行，请用: curl -fsSL ... | sudo bash"
+fi
+
+# ---------- 选择安装方式 ----------
+if [ -z "${METHOD}" ]; then
+    if command -v dpkg >/dev/null 2>&1; then
+        METHOD="deb"
+    elif command -v rpm >/dev/null 2>&1; then
+        METHOD="rpm"
+    else
+        METHOD="tar"
+    fi
+fi
+
+# ---------- 卸载 ----------
+if [ "${UNINSTALL}" -eq 1 ]; then
+    log "卸载 nginx-pqc ..."
+    case "${METHOD}" in
+        deb) dpkg -r nginx-pqc 2>/dev/null || true ;;
+        rpm) rpm -e nginx-pqc 2>/dev/null || true ;;
+        tar)
+            rm -rf "${PREFIX:-/usr/local/nginx}"
+            rm -f /usr/local/bin/start-nginx /usr/local/bin/nginx /usr/local/bin/nginx-pqc
+            ;;
+    esac
+    log "已卸载"
+    exit 0
+fi
+
+# ---------- 解析版本 ----------
+API="https://api.github.com"
+AUTH=()
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+    AUTH=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+fi
+
+log "查询最新版本 (${REPO}, 分支: ${BRANCH})..."
+if [ -z "${NGINX_VER}" ]; then
+    if [ "${BRANCH}" = "stable" ]; then PARITY='$2 % 2 == 0'; else PARITY='$2 % 2 == 1'; fi
+    TAGS=$(curl -fsSL "${AUTH[@]}" "${API}/repos/nginx/nginx/tags?per_page=100" 2>/dev/null || true)
+    ALL=$(printf '%s' "${TAGS}" | grep -oP '"name":\s*"release-\K[0-9]+\.[0-9]+\.[0-9]+' | sort -uV || true)
+    NGINX_VER=$(printf '%s\n' "${ALL}" | awk -F. "${PARITY}" | tail -1)
+fi
+if [ -z "${OPENSSL_VER}" ]; then
+    OPENSSL_VER=$(curl -fsSL "${AUTH[@]}" "${API}/repos/openssl/openssl/releases" 2>/dev/null \
+        | grep -oP '"tag_name":\s*"\K[^"]+' | grep -viE 'alpha|beta|pre' | head -1 || true)
+fi
+[ -n "${NGINX_VER}" ]   || die "无法获取 nginx 版本"
+[ -n "${OPENSSL_VER}" ] || die "无法获取 OpenSSL 版本"
+OPENSSL_VER="${OPENSSL_VER#openssl-}"
+TAG="nginx-${NGINX_VER}-openssl-${OPENSSL_VER}"
+log "目标版本: nginx ${NGINX_VER} + OpenSSL ${OPENSSL_VER} (tag: ${TAG})"
+
+# ---------- 下载 Release 资产 ----------
+case "${METHOD}" in
+    deb) ASSET="nginx-pqc_${NGINX_VER}~${OPENSSL_VER}_amd64.deb" ;;
+    rpm) ASSET="nginx-pqc-${NGINX_VER}~${OPENSSL_VER}-1.x86_64.rpm" ;;
+    tar) ASSET="nginx-pqc-linux-amd64.tar.gz" ;;
+    *)   die "未知安装方式: ${METHOD}" ;;
+esac
+
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "${TMPDIR}"' EXIT
+
+log "下载 ${ASSET} ..."
+BASE="https://github.com/${REPO}/releases/download/${TAG}"
+if ! curl -fsSL --retry 3 --retry-delay 2 -o "${TMPDIR}/${ASSET}" "${BASE}/${ASSET}"; then
+    die "下载失败。可能该版本尚未发布，请检查:
+    https://github.com/${REPO}/releases/tag/${TAG}"
+fi
+# 下载校验和(存在则校验)
+if curl -fsSL --retry 3 -o "${TMPDIR}/SHA256SUMS" "${BASE}/SHA256SUMS" 2>/dev/null; then
+    log "校验文件完整性 ..."
+    (cd "${TMPDIR}" && sha256sum -c --ignore-missing SHA256SUMS) || die "SHA256 校验失败"
+fi
+
+# ---------- 安装 / 更新 ----------
+case "${METHOD}" in
+    deb)
+        if [ "${UPDATE}" -eq 1 ] || dpkg -s nginx-pqc >/dev/null 2>&1; then
+            log "更新 nginx-pqc (${TAG}) ..."
+            dpkg -i "${TMPDIR}/${ASSET}"
+        else
+            log "安装 nginx-pqc (${TAG}) ..."
+            dpkg -i "${TMPDIR}/${ASSET}"
+        fi
+        ;;
+    rpm)
+        log "安装 nginx-pqc (${TAG}) ..."
+        if command -v dnf >/dev/null 2>&1; then
+            dnf install -y "${TMPDIR}/${ASSET}"
+        else
+            rpm -Uvh "${TMPDIR}/${ASSET}"
+        fi
+        ;;
+    tar)
+        DEST="${PREFIX:-/usr/local/nginx}"
+        log "解压到 ${DEST} ..."
+        mkdir -p "${DEST}"
+        tar -xzf "${TMPDIR}/${ASSET}" -C "${TMPDIR}"
+        cp -a "${TMPDIR}/nginx-pqc/usr/local/nginx/." "${DEST}/"
+        install -m 0755 "${TMPDIR}/nginx-pqc/start-nginx.sh" /usr/local/bin/start-nginx
+        ln -sf "${DEST}/nginx" /usr/local/bin/nginx
+        ln -sf "${DEST}/nginx" /usr/local/bin/nginx-pqc
+        id -u nginx >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin nginx || true
+        chown -R nginx:nginx "${DEST}/logs" "${DEST}"/*_temp 2>/dev/null || true
+        ;;
+esac
+
+# ---------- 验证 ----------
+log "验证安装 ..."
+command -v nginx >/dev/null 2>&1 && nginx -V 2>&1 | head -1 || true
+if [ -z "${NGINX_VER}" ]; then
+    install_ver="${OPENSSL_VER}"
+fi
+log "完成! nginx ${NGINX_VER} + OpenSSL ${OPENSSL_VER} 已就绪"
+echo
+echo "常用命令:"
+echo "  nginx -t                 配置语法检查"
+echo "  nginx -s reload          热重载配置"
+echo "  systemctl start nginx-pqc  (deb/rpm) 启动服务"
+echo "  或直接: nginx"

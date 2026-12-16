@@ -26,7 +26,37 @@
 
 ## 使用方法
 
-### 方式一：deb 安装（推荐）
+### 方式一：一键脚本（推荐）
+
+一条命令自动下载并安装/更新到最新版本：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/GukashaRe/nginx-pqc-builder/main/install.sh | sudo bash
+```
+
+指定 nginx 分支（稳定版 / 主线版）：
+
+```bash
+# 主线版（奇数次版本，如 1.31.x）
+curl -fsSL .../install.sh | sudo bash -s -- --branch mainline
+
+# 指定 nginx / OpenSSL 版本
+curl -fsSL .../install.sh | sudo bash -s -- --nginx 1.30.9 --openssl 4.1.1
+```
+
+脚本会自动：判断系统包管理器（deb/rpm/tar）→ 查询最新版本 → 下载 Release 资产 → 校验 SHA256 → 安装或更新。
+
+其他参数：
+
+```bash
+--update                显式更新（默认：已安装则更新，未安装则安装）
+--uninstall             卸载
+--method deb|rpm|tar    指定安装方式（默认自动）
+--prefix <路径>         tar 方式的安装路径（默认 /usr/local/nginx）
+--help                  查看帮助
+```
+
+### 方式二：deb 手动安装
 
 ```bash
 sudo dpkg -i nginx-pqc_*.deb
@@ -44,7 +74,7 @@ nginx -s reload     # 热重载
 
 也可以直接用别名 `nginx-pqc`（和系统里其它 nginx 区分）。
 
-### 方式二：tar 包
+### 方式三：tar 包
 
 ```bash
 tar -xzf nginx-pqc-linux-amd64.tar.gz
@@ -52,7 +82,7 @@ cd nginx-pqc
 sudo ./start-nginx.sh
 ```
 
-### 方式三：rpm
+### 方式四：rpm
 
 ```bash
 sudo rpm -ivh nginx-pqc-*.rpm
@@ -162,6 +192,7 @@ make -j"$(nproc)"
 
 ```
 .github/workflows/nginx_build.yml   # 构建 + 测试 + 打包 + 发布
+install.sh                           # 一键下载 & 安装 / 更新脚本
 ```
 
 ---
