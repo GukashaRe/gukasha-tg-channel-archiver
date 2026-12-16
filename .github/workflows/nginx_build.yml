@@ -265,41 +265,65 @@ jobs:
           set -euo pipefail
           SRC="nginx-${V}/src/event/ngx_event_openssl_stapling.c"
 
-          # 已经是新式访问器 / 新式 const 声明（nginx >= 1.29.4 原生兼容）就跳过
-          if ! grep -q "serial->length\|serial->data" "$SRC"; then
-            echo "nginx ${V} 原生兼容 OpenSSL 4.0，跳过补丁"
+          # 需要打补丁的两种情况：
+          #   a) 老写法使用 ASN1_INTEGER 成员（nginx < 1.29.4）
+          #   b) X509_NAME 局部指针缺 const（OpenSSL 4.0 返回 const 指针）
+          # 已经两者都兼容的（nginx >= 1.29.4）直接跳过，保证上下版本都能编译。
+          NEED=0
+          if grep -q "serial->length\|serial->data" "$SRC"; then NEED=1; fi
+          if grep -qP "^[ \t]*X509_NAME[ \t]*\*[ \t]*(name|sname|iname)\b" "$SRC"; then NEED=1; fi
+          if [ "${NEED}" -eq 0 ]; then
+            echo "nginx ${V} 原生兼容 OpenSSL 4.0 / 3.x，跳过补丁"
             exit 0
           fi
 
-          echo "nginx ${V} 仍使用 ASN1_INTEGER 内部成员，应用 OpenSSL 4.0 兼容补丁"
+          echo "nginx ${V} 应用 OpenSSL 4.0 兼容补丁（上下兼容旧/新 nginx）"
 
           python3 - "$SRC" <<'PYEOF'
           import re, sys
           path = sys.argv[1]
           src = open(path, encoding="utf-8").read()
+          changed = []
 
-          src = re.sub(r"\bserial->data\b", "ASN1_STRING_get0_data(serial)", src)
-          src = re.sub(r"\bserial->length\b", "ASN1_STRING_length(serial)", src)
+          # 1) OpenSSL 4.0 起 ASN1_INTEGER 不再暴露结构体成员（serial->data/length）
+          #    改用访问器。老版 nginx(<1.29.4) 需要；新版没有这两个写法会自动跳过。
+          new, n = re.subn(r"\bserial->data\b", "ASN1_STRING_get0_data(serial)", src)
+          if n: changed.append(f"serial->data x{n}"); src = new
+          new, n = re.subn(r"\bserial->length\b", "ASN1_STRING_length(serial)", src)
+          if n: changed.append(f"serial->length x{n}"); src = new
 
-          # OpenSSL 4.0 把 X509_get_*_name() 的返回类型改成了 const X509_NAME*，
-          # 局部指针变量本身还要能重新赋值，所以必须写成 "const X509_NAME *name;"。
-          # 写成 "X509_NAME *const name;" 会让指针变量本身只读，
-          # 赋值时会报 assignment of read-only variable。
-          src = re.sub(
-              r"(^[ \t]*)X509_NAME([ \t]+)\*\s*(name|sname|iname)\b",
-              r"\1const X509_NAME\2*\3",
+          # 2) X509_get_*_name() 在 OpenSSL 4.0 返回 const X509_NAME*，
+          #    所以局部指针变量要声明为 "const X509_NAME *name"（指向 const，变量本身可赋值）。
+          #    注意不能写成 "X509_NAME *const name" —— 那样指针本身只读，赋值就报
+          #    assignment of read-only variable。
+          #    兼容写法：只改写「尚未带 const」的声明，见下面的负向前缀。
+          def add_const(m):
+              indent, name = m.group(1), m.group(2)
+              return f"{indent}const X509_NAME *{name}"
+          new, n = re.subn(
+              r"(^[ \t]*)(?<!const )X509_NAME[ \t]*\*\s*(name|sname|iname)\b",
+              add_const,
               src,
               flags=re.M,
           )
-          # 同一行第二个变量：如 "const X509_NAME *name, *sname;"，把 ", *sname" 也补上 const 语义
-          src = re.sub(
-              r"(const X509_NAME[^;\n]*?),([ \t]*)\*(name|sname|iname)\b",
-              r"\1,\2const X509_NAME *\3",
+          if n: changed.append(f"const X509_NAME* x{n}"); src = new
+          # 同一行逗号分隔的后续变量：如 "const X509_NAME *name, *sname;"
+          new, n = re.subn(
+              r"(const X509_NAME[^;\n]*?),[ \t]*\*(name|sname|iname)\b",
+              r"\1, const X509_NAME *\2",
               src,
           )
+          if n: changed.append(f"comma-const x{n}"); src = new
+          # 兜底：修正历史上错误生成的 "X509_NAME *const name;"（指针本身只读）
+          new, n = re.subn(
+              r"X509_NAME[ \t]*\*const[ \t]*(name|sname|iname)\b",
+              r"const X509_NAME *\1",
+              src,
+          )
+          if n: changed.append(f"fix-pointer-const x{n}"); src = new
 
           open(path, "w", encoding="utf-8").write(src)
-          print("patched:", path)
+          print("patched:", path, "|", ", ".join(changed) if changed else "no-op")
           PYEOF
 
           if grep -n "serial->length\|serial->data" "$SRC"; then
