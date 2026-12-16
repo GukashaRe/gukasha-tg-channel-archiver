@@ -147,9 +147,9 @@ fi
 if [ "${FORCE_INSTALL}" -eq 1 ]; then
     log "--install 指定：强制安装/重装"
 elif [ "${INSTALLED}" -eq 1 ]; then
-    # 已安装：只执行更新（默认更新到最新 release）
+    # 已安装：只执行更新；是否真的需要下载由后面版本比较决定
     UPDATE=1
-    log "检测到已安装版本: ${LOCAL_VER:-未知}，将执行更新"
+    log "检测到已安装版本: ${LOCAL_VER:-未知}"
 else
     # 未安装：按需求给出提示并退出
     warn "未检测到本机已安装 nginx-pqc"
@@ -198,6 +198,34 @@ fi
 OPENSSL_VER="${OPENSSL_VER#openssl-}"
 TAG="nginx-${NGINX_VER}-openssl-${OPENSSL_VER}"
 log "目标版本: nginx ${NGINX_VER} + OpenSSL ${OPENSSL_VER} (tag: ${TAG})"
+
+# ---------- 比较本地版本：已是最新/更新则不下载 ----------
+if [ "${FORCE_INSTALL}" -eq 0 ] && [ "${INSTALLED}" -eq 1 ]; then
+    LOCAL_NGINX=""
+    LOCAL_OPENSSL=""
+    case "${LOCAL_VER}" in
+        "") ;;
+        *)
+            LOCAL_NGINX=$(printf '%s' "${LOCAL_VER}" | grep -oP '^[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+            if [ -n "${LOCAL_NGINX}" ]; then
+                REST="${LOCAL_VER#${LOCAL_NGINX}}"
+                REST="${REST#[~.]}"
+                LOCAL_OPENSSL=$(printf '%s' "${REST}" | grep -oP '^[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+            fi
+            ;;
+    esac
+    # 对 tar 安装方式，从 nginx -V 提取编译进去的 OpenSSL 版本
+    if [ -x "${PREFIX:-/usr/local/nginx}/nginx" ]; then
+        [ -n "${LOCAL_NGINX}" ] || LOCAL_NGINX=$("${PREFIX:-/usr/local/nginx}/nginx" -v 2>&1 | grep -oP 'nginx/\K[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+        LOCAL_OPENSSL=$("${PREFIX:-/usr/local/nginx}/nginx" -V 2>&1 | grep -oP 'built with OpenSSL \K[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+    fi
+    [ -n "${LOCAL_NGINX}" ] || LOCAL_NGINX=$(printf '%s' "${LOCAL_VER}" | grep -oP '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+    log "本地版本: nginx ${LOCAL_NGINX:-未知} + OpenSSL ${LOCAL_OPENSSL:-未知}"
+    if [ "${LOCAL_NGINX}" = "${NGINX_VER}" ] && [ "${LOCAL_OPENSSL}" = "${OPENSSL_VER}" ]; then
+        log "已是最新版本，无需更新"
+        exit 0
+    fi
+fi
 
 # ---------- 解析 Release 资产 ----------
 # 不按文件名硬编码猜测：直接查询该 tag 的 release 资产列表，按后缀挑选。
