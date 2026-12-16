@@ -185,8 +185,13 @@ esac
 [ -n "${ASSET}" ] || die "Release ${TAG} 里没有 ${METHOD} 资产，可用资产:
 $(printf '%s\n' "${ASSETS}" | sed 's/^/    /')"
 
-TMPDIR="$(mktemp -d)"
-trap 'rm -rf "${TMPDIR}"' EXIT
+TMPDIR="$(mktemp -d -t nginx-pqc.XXXXXX)"
+cleanup() {
+    rm -rf "${TMPDIR}" 2>/dev/null || true
+    # 清理上次异常中断残留的临时目录（只清理本脚本创建的）
+    find /tmp -maxdepth 1 -type d -name 'nginx-pqc.*' -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
 
 log "下载 ${ASSET} ..."
 BASE="https://github.com/${REPO}/releases/download/${TAG}"
@@ -244,6 +249,7 @@ case "${METHOD}" in
         ln -sf "${DEST}/nginx" /usr/local/bin/nginx-pqc
         id -u nginx >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin nginx || true
         chown -R nginx:nginx "${DEST}/logs" "${DEST}"/*_temp 2>/dev/null || true
+        rm -rf "${TMPDIR}"/nginx-pqc 2>/dev/null || true
         ;;
 esac
 
