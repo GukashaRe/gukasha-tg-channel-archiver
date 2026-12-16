@@ -798,28 +798,38 @@ jobs:
           sudo /usr/local/nginx/nginx -t
 
           echo "--- 服务启动 ---"
-          # 注意：GitHub 托管的 runner 里 systemctl 存在但 PID 1 不是 systemd，
-          # 必须判断 /run/systemd/system 是否存在，否则 systemctl start 会直接失败。
-          if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-            sudo systemctl start nginx-pqc
-          else
-            sudo /usr/local/nginx/nginx
-          fi
-          # 等 pid 文件出现，最多 10 秒（nginx 启动后写 pid）
-          for i in $(seq 1 20); do [ -s /usr/local/nginx/logs/nginx.pid ] && break; sleep 0.5; done
-          if [ ! -s /usr/local/nginx/logs/nginx.pid ]; then
+          # 不用 systemd/daemon 模式：在容器/runner 里直接前台启动更可靠、错误也能看到。
+          # 用独立端口 + 独立临时目录，避免和系统已有的 80 端口冲突。
+          sudo mkdir -p /tmp/ngx-smoke/logs
+          sudo tee /tmp/ngx-smoke/nginx.conf >/dev/null <<'NGXCONF'
+          worker_processes 1;
+          error_log /tmp/ngx-smoke/logs/error.log info;
+          pid /tmp/ngx-smoke/nginx.pid;
+          events { worker_connections 64; }
+          http {
+              access_log /tmp/ngx-smoke/logs/access.log;
+              server {
+                  listen 127.0.0.1:18080;
+                  location / { return 200 "ok\n"; }
+              }
+          }
+          NGXCONF
+          sudo /usr/local/nginx/nginx -p /tmp/ngx-smoke -c /tmp/ngx-smoke/nginx.conf -t
+          sudo /usr/local/nginx/nginx -p /tmp/ngx-smoke -c /tmp/ngx-smoke/nginx.conf
+          # 等 pid 文件出现，最多 10 秒
+          for i in $(seq 1 20); do [ -s /tmp/ngx-smoke/nginx.pid ] && break; sleep 0.5; done
+          if [ ! -s /tmp/ngx-smoke/nginx.pid ]; then
             echo "::error::nginx 未启动成功，日志如下："
-            sudo cat /usr/local/nginx/logs/error.log 2>/dev/null || true
+            sudo cat /tmp/ngx-smoke/logs/error.log 2>/dev/null || true
             exit 1
           fi
-          curl -s -o /dev/null -w "HTTP %{http_code}\n" --max-time 5 http://127.0.0.1/ || true
+          curl -sf --max-time 5 http://127.0.0.1:18080/ | grep -q ok
+          echo "HTTP 200 OK"
 
           echo "--- 停止 ---"
-          if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-            sudo systemctl stop nginx-pqc || true
-          else
-            sudo /usr/local/nginx/nginx -s quit || true
-          fi
+          sudo /usr/local/nginx/nginx -p /tmp/ngx-smoke -c /tmp/ngx-smoke/nginx.conf -s quit || true
+          sleep 1
+          sudo pkill -f "/usr/local/nginx/nginx -p /tmp/ngx-smoke" 2>/dev/null || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
