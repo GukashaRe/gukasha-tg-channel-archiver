@@ -195,9 +195,23 @@ if ! curl "${CURL_PROXY[@]}" -fsSL --retry 3 --retry-delay 2 -o "${TMPDIR}/${ASS
     https://github.com/${REPO}/releases/tag/${TAG}"
 fi
 # 下载校验和(存在则校验)
+# 注意：SHA256SUMS 里的文件名可能与 GitHub Release 实际资产名不完全一致
+# （例如 nFPM 打包时版本号里的 ~ 会被规范化成 .）。所以按「扩展名」在
+# SHA256SUMS 里找到对应行，再比对下载文件的 sha256。
 if curl "${CURL_PROXY[@]}" -fsSL --retry 3 -o "${TMPDIR}/SHA256SUMS" "${BASE}/SHA256SUMS" 2>/dev/null; then
     log "校验文件完整性 ..."
-    (cd "${TMPDIR}" && sha256sum -c --ignore-missing SHA256SUMS) || die "SHA256 校验失败"
+    case "${METHOD}" in
+        deb) SUM_PAT="\.deb$" ;;
+        rpm) SUM_PAT="\.rpm$" ;;
+        tar) SUM_PAT="\.tar\.gz$" ;;
+    esac
+    EXPECTED=$(grep -E "${SUM_PAT}" "${TMPDIR}/SHA256SUMS" | awk '{print $1}' | head -1 || true)
+    [ -n "${EXPECTED}" ] || die "SHA256SUMS 里找不到 ${METHOD} 类型的校验和"
+    ACTUAL=$(sha256sum "${TMPDIR}/${ASSET}" | awk '{print $1}')
+    if [ "${EXPECTED}" != "${ACTUAL}" ]; then
+        die "SHA256 校验失败：期望 ${EXPECTED}，实际 ${ACTUAL}"
+    fi
+    log "SHA256 校验通过"
 fi
 
 # ---------- 安装 / 更新 ----------
