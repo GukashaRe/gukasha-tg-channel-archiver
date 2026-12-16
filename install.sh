@@ -13,6 +13,7 @@
 #   --nginx  <版本>              指定 nginx 版本
 #   --openssl <版本>             指定 OpenSSL 版本
 #   --update                     显式指定更新模式(默认就是:没有安装则安装，已安装则更新)
+#   --install                    强制安装/重装(跳过“已安装才更新”的检测)
 #   --uninstall                  卸载已安装的包
 #   --method <deb|rpm|tar>       指定安装方式(默认自动: 有 dpkg 用 deb, 有 rpm 用 rpm, 否则 tar)
 #   --prefix <路径>              tar 方式安装路径(默认 /usr/local/nginx)
@@ -32,6 +33,7 @@ BRANCH="stable"
 NGINX_VER=""
 OPENSSL_VER=""
 UPDATE=0
+FORCE_INSTALL=0
 UNINSTALL=0
 METHOD=""
 PREFIX=""
@@ -42,7 +44,7 @@ warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 
 usage() {
-    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
 }
 
@@ -55,6 +57,7 @@ while [ $# -gt 0 ]; do
         --prefix)     PREFIX="${2:-}"; shift 2 ;;
         --proxy)      PROXY_URL="${2:-}"; shift 2 ;;
         --update)     UPDATE=1; shift ;;
+        --install)    FORCE_INSTALL=1; shift ;;
         --uninstall)  UNINSTALL=1; shift ;;
         --help|-h)    usage ;;
         *)            die "未知参数: $1 (--help 查看帮助)" ;;
@@ -125,6 +128,35 @@ if [ "${UNINSTALL}" -eq 1 ]; then
     esac
     log "已卸载"
     exit 0
+fi
+
+# ---------- 检测本地是否已安装 ----------
+INSTALLED=0
+LOCAL_VER=""
+if command -v dpkg >/dev/null 2>&1 && dpkg -s nginx-pqc >/dev/null 2>&1; then
+    INSTALLED=1
+    LOCAL_VER="$(dpkg-query -W -f='${Version}' nginx-pqc 2>/dev/null || true)"
+elif command -v rpm >/dev/null 2>&1 && rpm -q nginx-pqc >/dev/null 2>&1; then
+    INSTALLED=1
+    LOCAL_VER="$(rpm -q --qf '%{VERSION}' nginx-pqc 2>/dev/null || true)"
+elif [ -x "${PREFIX:-/usr/local/nginx}/nginx" ]; then
+    INSTALLED=1
+    LOCAL_VER="$("${PREFIX:-/usr/local/nginx}/nginx" -v 2>&1 | grep -oP 'nginx/\K[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+fi
+
+if [ "${FORCE_INSTALL}" -eq 1 ]; then
+    log "--install 指定：强制安装/重装"
+elif [ "${INSTALLED}" -eq 1 ]; then
+    # 已安装：只执行更新（默认更新到最新 release）
+    UPDATE=1
+    log "检测到已安装版本: ${LOCAL_VER:-未知}，将执行更新"
+else
+    # 未安装：按需求给出提示并退出
+    warn "未检测到本机已安装 nginx-pqc"
+    echo "请先安装后再使用本脚本更新，例如:"
+    echo "  curl -fsSL https://github.com/GukashaRe/nginx-pqc-builder/raw/refs/heads/main/install.sh | sudo bash"
+    echo "  或使用 --install 强制安装 / --method deb|rpm|tar 手动安装 release 资产"
+    exit 1
 fi
 
 # ---------- 解析版本 ----------

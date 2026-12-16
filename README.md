@@ -44,12 +44,13 @@ curl -fsSL .../install.sh | sudo bash -s -- --branch mainline
 curl -fsSL .../install.sh | sudo bash -s -- --nginx 1.30.9 --openssl 4.1.1
 ```
 
-脚本会自动：判断系统包管理器（deb/rpm/tar）→ 查询最新版本 → 下载 Release 资产 → 校验 SHA256 → 安装或更新。
+脚本会自动：检测本机是否已安装 → 已安装则更新到最新 Release，未安装则提示并退出（首次安装请加 `--install`）→ 判断系统包管理器（deb/rpm/tar）→ 查询版本 → 下载 Release 资产 → 校验 SHA256 → 安装或更新。
 
 其他参数：
 
 ```bash
---update                显式更新（默认：已安装则更新，未安装则安装）
+--update                显式更新（默认：检测到已安装则更新；未安装会提示并退出）
+--install               强制安装/重装（跳过“已安装才更新”检测）
 --uninstall             卸载
 --method deb|rpm|tar    指定安装方式（默认自动）
 --prefix <路径>         tar 方式的安装路径（默认 /usr/local/nginx）
