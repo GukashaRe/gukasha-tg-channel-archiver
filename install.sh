@@ -111,13 +111,23 @@ OPENSSL_VER="${OPENSSL_VER#openssl-}"
 TAG="nginx-${NGINX_VER}-openssl-${OPENSSL_VER}"
 log "目标版本: nginx ${NGINX_VER} + OpenSSL ${OPENSSL_VER} (tag: ${TAG})"
 
-# ---------- 下载 Release 资产 ----------
+# ---------- 解析 Release 资产 ----------
+# 不按文件名硬编码猜测：直接查询该 tag 的 release 资产列表，按后缀挑选。
+# （nFPM 会把版本号里的 ~ 等字符规范化，文件名和 tag 里的版本号不一定完全一致）
+REL_JSON="$(curl -fsSL "${AUTH[@]}" "${API}/repos/${REPO}/releases/tags/${TAG}" 2>/dev/null || true)"
+if [ -z "${REL_JSON}" ]; then
+    die "找不到 Release ${TAG}。可能该版本尚未发布，请检查:
+    https://github.com/${REPO}/releases/tag/${TAG}"
+fi
+ASSETS="$(printf '%s' "${REL_JSON}" | grep -oP '"name":\s*"\K[^"]+' || true)"
 case "${METHOD}" in
-    deb) ASSET="nginx-pqc_${NGINX_VER}~${OPENSSL_VER}_amd64.deb" ;;
-    rpm) ASSET="nginx-pqc-${NGINX_VER}~${OPENSSL_VER}-1.x86_64.rpm" ;;
-    tar) ASSET="nginx-pqc-linux-amd64.tar.gz" ;;
+    deb) ASSET="$(printf '%s\n' "${ASSETS}" | grep -E '\.deb$' | head -1)" ;;
+    rpm) ASSET="$(printf '%s\n' "${ASSETS}" | grep -E '\.rpm$' | head -1)" ;;
+    tar) ASSET="$(printf '%s\n' "${ASSETS}" | grep -E '\.tar\.gz$' | head -1)" ;;
     *)   die "未知安装方式: ${METHOD}" ;;
 esac
+[ -n "${ASSET}" ] || die "Release ${TAG} 里没有 ${METHOD} 资产，可用资产:
+$(printf '%s\n' "${ASSETS}" | sed 's/^/    /')"
 
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "${TMPDIR}"' EXIT
