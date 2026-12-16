@@ -743,6 +743,16 @@ jobs:
               dst: /usr/local/bin/start-nginx
               file_info:
                 mode: 0755
+            # 把 nginx 也放进 PATH：软链到已编译 prefix 下的二进制，
+            # 直接 nginx -t / nginx -s reload 即可（编译时 prefix=/usr/local/nginx，
+            # 默认配置路径正确，无需额外 -c）。
+            - src: /usr/local/nginx/nginx
+              dst: /usr/local/bin/nginx
+              type: symlink
+            # 带版本信息的别名，多个 nginx 并存时便于区分
+            - src: /usr/local/nginx/nginx
+              dst: /usr/local/bin/nginx-pqc
+              type: symlink
             # 单元文件也按 conffile 处理，允许管理员本地改
             - src: nginx-pqc/nginx-pqc.service
               dst: /etc/systemd/system/nginx-pqc.service
@@ -793,6 +803,11 @@ jobs:
 
           echo "--- 包信息 ---"
           dpkg -s nginx-pqc | grep -E '^(Package|Version|Description)'
+
+          echo "--- PATH 可用性 ---"
+          command -v nginx && nginx -v
+          command -v start-nginx && echo "start-nginx found"
+          command -v nginx-pqc && nginx-pqc -v
 
           echo "--- 配置语法 ---"
           sudo /usr/local/nginx/nginx -t
