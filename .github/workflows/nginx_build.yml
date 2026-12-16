@@ -3,8 +3,16 @@ name: Build Nginx with Post-Quantum OpenSSL
 on:
   workflow_dispatch:
     inputs:
+      nginx_branch:
+        description: 'Nginx 分支：stable=稳定版（偶数次版本），mainline=主线版（奇数次版本）'
+        required: false
+        type: choice
+        default: stable
+        options:
+          - stable
+          - mainline
       nginx_version:
-        description: 'Nginx 版本，留空自动取最新稳定版'
+        description: '指定 Nginx 版本（如 1.28.3），留空则按上面的分支自动取最新'
         required: false
         default: ''
       openssl_version:
@@ -45,27 +53,62 @@ jobs:
         id: ver
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_NGINX: ${{ inputs.nginx_version }}
-          INPUT_OPENSSL: ${{ inputs.openssl_version }}
+          NGINX_BRANCH: ${{ inputs.nginx_branch || 'stable' }}
+          INPUT_NGINX: ${{ inputs.nginx_version || '' }}
+          INPUT_OPENSSL: ${{ inputs.openssl_version || '' }}
         run: |
           set -euo pipefail
           API="https://api.github.com"
           AUTH=(-H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json")
 
-          # ---------- Nginx：取偶数 minor（stable 分支）----------
+          # ---------- Nginx 分支选择 ----------
+          # nginx 约定：偶数次版本号 = stable（如 1.30.x），奇数次 = mainline（如 1.31.x）
+          BRANCH="${NGINX_BRANCH}"
+          if [ "${BRANCH}" != "stable" ] && [ "${BRANCH}" != "mainline" ]; then
+            echo "::error::未知的 nginx_branch: '${BRANCH}'（只能是 stable 或 mainline）"
+            exit 1
+          fi
+          if [ "${BRANCH}" = "stable" ]; then
+            BRANCH_NAME="稳定版(stable)"
+            PARITY='$2 % 2 == 0'
+          else
+            BRANCH_NAME="主线版(mainline)"
+            PARITY='$2 % 2 == 1'
+          fi
+
+          # ---------- Nginx 版本 ----------
           NGINX_VERSION="${INPUT_NGINX}"
           if [ -z "${NGINX_VERSION}" ]; then
             TAGS=$(curl -fsSL "${AUTH[@]}" "${API}/repos/nginx/nginx/tags?per_page=100" || true)
+            # tags 接口按提交时间倒序返回，前 100 个足够覆盖 stable 与 mainline 各自的最新版本
             ALL=$(printf '%s' "${TAGS}" \
               | grep -oP '"name":\s*"release-\K[0-9]+\.[0-9]+\.[0-9]+' \
               | sort -uV || true)
-            NGINX_VERSION=$(printf '%s\n' "${ALL}" | awk -F. '$2 % 2 == 0' | tail -1)
-            [ -n "${NGINX_VERSION}" ] || NGINX_VERSION=$(printf '%s\n' "${ALL}" | tail -1)
+            NGINX_VERSION=$(printf '%s\n' "${ALL}" | awk -F. "${PARITY}" | tail -1)
+            if [ -z "${NGINX_VERSION}" ]; then
+              echo "::error::tags 中找不到 ${BRANCH_NAME} 的版本（共取到 ${ALL:-0} 个 tag）"
+              exit 1
+            fi
+          else
+            # 手动指定版本时做一次分支一致性校验，避免选错分支不自知
+            MINOR=${NGINX_VERSION#*.}; MINOR=${MINOR%%.*}
+            if { [ "${BRANCH}" = "stable" ] && [ $((MINOR % 2)) -ne 0 ]; } \
+               || { [ "${BRANCH}" = "mainline" ] && [ $((MINOR % 2)) -eq 0 ]; }; then
+              echo "::warning::指定版本 ${NGINX_VERSION} 与分支 ${BRANCH} 不一致（stable 应为偶数次版本，mainline 应为奇数次版本）"
+            fi
           fi
           if [[ ! "${NGINX_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::无法解析 Nginx 版本号: '${NGINX_VERSION}'"
             exit 1
           fi
+          NGINX_MINOR=$(printf '%s' "${NGINX_VERSION}" | cut -d. -f2)
+          if [ $((NGINX_MINOR % 2)) -eq 0 ]; then
+            NGINX_STABLE=true
+          else
+            NGINX_STABLE=false
+          fi
+          echo "分支:    ${BRANCH_NAME}"
+          echo "nginx 次版本为 ${NGINX_MINOR}（偶数=stable，奇数=mainline）"
 
           # ---------- OpenSSL：排除 alpha/beta 预发布 ----------
           OSSL_TAG="${INPUT_OPENSSL}"
@@ -87,7 +130,10 @@ jobs:
           echo "nginx=${NGINX_VERSION}" >> "$GITHUB_OUTPUT"
           echo "openssl=${OSSL_VER}" >> "$GITHUB_OUTPUT"
           echo "openssl_tag=${OSSL_TAG}" >> "$GITHUB_OUTPUT"
-          echo "Nginx:   ${NGINX_VERSION}"
+          echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "branch_name=${BRANCH_NAME}" >> "$GITHUB_OUTPUT"
+          echo "nginx_stable=${NGINX_STABLE}" >> "$GITHUB_OUTPUT"
+          echo "Nginx:   ${NGINX_VERSION} (${BRANCH_NAME})"
           echo "OpenSSL: ${OSSL_VER} (${OSSL_TAG})"
 
       # ------------------------------------------------------------------
@@ -120,7 +166,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: nginx-${{ steps.ver.outputs.nginx }}
-          key: ${{ runner.os }}-nginx-src-${{ steps.ver.outputs.nginx }}
+          key: ${{ runner.os }}-nginx-src-${{ steps.ver.outputs.branch }}-${{ steps.ver.outputs.nginx }}
 
       - name: 下载 Nginx 源码
         if: steps.cache-nginx-src.outputs.cache-hit != 'true'
@@ -433,6 +479,7 @@ jobs:
           V: ${{ steps.ver.outputs.nginx }}
           OSSL_VER: ${{ steps.ossl.outputs.version }}
           HTTP3: ${{ steps.nginx-build.outputs.http3 }}
+          NGINX_BRANCH: ${{ steps.ver.outputs.branch_name }}
         run: |
           set -euo pipefail
           rm -rf nginx-pqc
@@ -513,6 +560,7 @@ jobs:
           # BUILD-INFO
           {
             echo "Nginx:      ${V}"
+            echo "Nginx分支:  ${NGINX_BRANCH}"
             echo "OpenSSL:    ${OSSL_VER}"
             echo "OpenSSL库:  $("${OPENSSL_PREFIX}/bin/openssl" version)"
             echo "HTTP/3:     ${HTTP3}"
@@ -694,6 +742,7 @@ jobs:
             | 组件 | 版本 |
             | --- | --- |
             | Nginx | ${{ steps.ver.outputs.nginx }} |
+            | Nginx 分支 | ${{ steps.ver.outputs.branch_name }} |
             | OpenSSL | ${{ steps.ossl.outputs.version }} |
             | HTTP/3 | ${{ steps.nginx-build.outputs.http3 }} |
             | 平台 | Linux AMD64 |
