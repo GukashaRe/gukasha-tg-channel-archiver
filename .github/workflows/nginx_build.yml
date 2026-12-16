@@ -207,6 +207,14 @@ jobs:
       # ------------------------------------------------------------------
       # 2. 依赖 + 打包工具 nFPM（一条命令出 deb/rpm/apk）
       # ------------------------------------------------------------------
+      - name: 缓存 Go 模块（nFPM 构建缓存）
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-nfpm-v2.41.3
+
       - name: 安装构建依赖与 nFPM
         run: |
           set -euo pipefail
@@ -222,7 +230,9 @@ jobs:
             zlib1g-dev \
             rpm
           # 固定 nFPM 版本：@latest 可能某天改配置格式导致构建失败
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.3
+          if [ ! -x "$HOME/go/bin/nfpm" ]; then
+            go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.3
+          fi
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
           "$HOME/go/bin/nfpm" --version
 
@@ -244,7 +254,7 @@ jobs:
           set -euo pipefail
           rm -rf "nginx-${V}" "nginx-${V}.tar.gz"
           echo "下载 nginx-${V}"
-          if ! wget -q "https://nginx.org/download/nginx-${V}.tar.gz"; then
+          if ! wget -q --tries=3 --timeout=30 "https://nginx.org/download/nginx-${V}.tar.gz"; then
             echo "nginx.org 下载失败，改用 GitHub 归档"
             wget -q -O "nginx-${V}.tar.gz" \
               "https://github.com/nginx/nginx/archive/refs/tags/release-${V}.tar.gz"
@@ -381,7 +391,7 @@ jobs:
           rm -rf "${OPENSSL_PREFIX}" openssl-src openssl.tar.gz
           mkdir -p openssl-src
           echo "下载 ${OSSL_TAG}"
-          curl -fsSL -o openssl.tar.gz \
+          curl -fsSL --retry 3 --retry-delay 2 -o openssl.tar.gz \
             "https://github.com/openssl/openssl/archive/refs/tags/${OSSL_TAG}.tar.gz"
           tar -xzf openssl.tar.gz -C openssl-src --strip-components=1
           rm -f openssl.tar.gz
@@ -555,11 +565,45 @@ jobs:
           NGXCONF
           ./objs/nginx -p /tmp/ng -c /tmp/ng/nginx.conf -t
 
-          echo "--- 真实启动 + HTTPS/PQC 握手 ---"
+          echo "--- 真实启动 + HTTP 检查 ---"
           ./objs/nginx -p /tmp/ng -c /tmp/ng/nginx.conf
           sleep 1
           curl -sf --max-time 5 http://127.0.0.1:18080/ | grep -q ok
           ./objs/nginx -p /tmp/ng -c /tmp/ng/nginx.conf -s stop || true
+
+          echo "--- HTTPS + TLS 1.3 + PQC 握手 ---"
+          mkdir -p /tmp/ng/tls/logs
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj "/CN=localhost" \
+            -keyout /tmp/ng/tls/key.pem -out /tmp/ng/tls/cert.pem >/dev/null 2>&1
+          cat > /tmp/ng/tls/nginx.conf <<'NGXTLS'
+          worker_processes 1;
+          error_log /tmp/ng/tls/logs/error.log;
+          pid /tmp/ng/tls/nginx.pid;
+          events { worker_connections 64; }
+          http {
+              access_log off;
+              server {
+                  listen 127.0.0.1:18443 ssl;
+                  ssl_certificate     /tmp/ng/tls/cert.pem;
+                  ssl_certificate_key /tmp/ng/tls/key.pem;
+                  ssl_protocols TLSv1.3;
+                  location / { return 200 "tls-ok\n"; }
+              }
+          }
+          NGXTLS
+          ./objs/nginx -p /tmp/ng/tls -c /tmp/ng/tls/nginx.conf -t
+          ./objs/nginx -p /tmp/ng/tls -c /tmp/ng/tls/nginx.conf
+          sleep 1
+          curl -sf --max-time 5 --tlsv1.3 --insecure https://127.0.0.1:18443/ | grep -q tls-ok
+          echo "TLS 1.3 handshake OK"
+          echo "--- 尝试 PQC 密钥交换 X25519MLKEM768 ---"
+          if echo | "${OPENSSL_PREFIX}/bin/openssl" s_client -tls1_3 -groups X25519MLKEM768 -connect 127.0.0.1:18443 2>/dev/null | grep -q "New, TLSv1.3"; then
+            echo "PQC handshake OK"
+          else
+            echo "::warning::PQC group X25519MLKEM768 未协商成功（可能是客户端/服务器不支持）"
+          fi
+          ./objs/nginx -p /tmp/ng/tls -c /tmp/ng/tls/nginx.conf -s stop || true
 
       - name: 提取 OpenSSL 版本
         id: ossl
@@ -1006,6 +1050,7 @@ jobs:
           PYEOF
 
       - name: 合并到 Release 正文
+        id: editor
         uses: actions/github-script@v7
         env:
           NOTES_FILE: RELEASE_NGINX_NOTES.md
@@ -1076,7 +1121,7 @@ jobs:
             > 升级说明：`/usr/local/nginx/conf/nginx.conf` 已注册为 conffile，
             > 升级时不会覆盖你的配置。
 
-            ${{ steps.notes.outputs.editor }}
+            ${{ steps.editor.outputs.editor }}
           files: |
             nginx-pqc-linux-amd64.tar.gz
             SHA256SUMS
