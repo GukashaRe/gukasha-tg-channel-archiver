@@ -64,10 +64,32 @@ done
 # ---------- 代理配置 ----------
 # 与 curl 自己的环境变量行为保持一致：优先 PROXY_URL（--proxy 参数），
 # 否则自动读取 https_proxy / HTTPS_PROXY / http_proxy / HTTP_PROXY / ALL_PROXY。
+# 通过 `... | sudo bash` 运行时 sudo 默认会清空环境变量，
+# 这里再从父进程/祖先进程的 /proc/*/environ 里兜底找一次代理设置。
+if [ -z "${PROXY_URL}" ]; then
+    pid="${PPID:-0}"
+    for _ in 1 2 3 4; do
+        [ "${pid}" -gt 0 ] || break
+        envfile="/proc/${pid}/environ"
+        if [ -r "${envfile}" ]; then
+            found=$(tr '\0' '\n' < "${envfile}" 2>/dev/null \
+                | grep -iE '^(https?_proxy|all_proxy)=' | grep -iE 'https?_proxy' | head -1 || true)
+            [ -n "${found}" ] || found=$(tr '\0' '\n' < "${envfile}" 2>/dev/null \
+                | grep -iE '^all_proxy=' | head -1 || true)
+            if [ -n "${found}" ]; then
+                PROXY_URL="${found#*=}"
+                break
+            fi
+        fi
+        pid=$(awk '/^PPid:/ {print $2}' "/proc/${pid}/status" 2>/dev/null || echo 0)
+    done
+fi
 CURL_PROXY=()
 if [ -n "${PROXY_URL}" ]; then
     CURL_PROXY=(--proxy "${PROXY_URL}")
     log "使用代理: ${PROXY_URL}"
+else
+    warn "未检测到代理环境变量；如需要请用 --proxy <url> 或 sudo -E 保留环境变量"
 fi
 
 # ---------- 权限检查 ----------
