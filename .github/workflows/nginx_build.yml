@@ -597,6 +597,10 @@ jobs:
           cp -r "nginx-${V}/conf" nginx-pqc/usr/local/nginx/conf
           # 把 nginx.conf 单独拎出来，作为 conffile 安装（升级不覆盖用户修改）
           mv nginx-pqc/usr/local/nginx/conf/nginx.conf nginx-pqc/nginx.conf.dist
+          # 默认配置里 `#user nobody;` 被注释，worker 会以编译默认用户(nobody)运行，
+          # 但 postinstall 把 logs 目录 chown 给了 nginx 用户 -> worker 写不了日志。
+          # 这里显式启用 nginx 用户，与 postinstall 保持一致。
+          sed -i 's/^#user  nobody;/user  nginx;/' nginx-pqc/nginx.conf.dist
 
           for d in logs client_body_temp proxy_temp fastcgi_temp uwsgi_temp scgi_temp; do
             mkdir -p "nginx-pqc/usr/local/nginx/${d}"
@@ -794,17 +798,28 @@ jobs:
           sudo /usr/local/nginx/nginx -t
 
           echo "--- 服务启动 ---"
-          if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files nginx-pqc.service >/dev/null 2>&1; then
-            sudo systemctl start nginx-pqc || sudo /usr/local/nginx/nginx
+          # 注意：GitHub 托管的 runner 里 systemctl 存在但 PID 1 不是 systemd，
+          # 必须判断 /run/systemd/system 是否存在，否则 systemctl start 会直接失败。
+          if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            sudo systemctl start nginx-pqc
           else
             sudo /usr/local/nginx/nginx
           fi
-          sleep 2
-          test -s /usr/local/nginx/logs/nginx.pid
+          # 等 pid 文件出现，最多 10 秒（nginx 启动后写 pid）
+          for i in $(seq 1 20); do [ -s /usr/local/nginx/logs/nginx.pid ] && break; sleep 0.5; done
+          if [ ! -s /usr/local/nginx/logs/nginx.pid ]; then
+            echo "::error::nginx 未启动成功，日志如下："
+            sudo cat /usr/local/nginx/logs/error.log 2>/dev/null || true
+            exit 1
+          fi
           curl -s -o /dev/null -w "HTTP %{http_code}\n" --max-time 5 http://127.0.0.1/ || true
 
           echo "--- 停止 ---"
-          sudo systemctl stop nginx-pqc 2>/dev/null || sudo /usr/local/nginx/nginx -s quit || true
+          if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            sudo systemctl stop nginx-pqc || true
+          else
+            sudo /usr/local/nginx/nginx -s quit || true
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
