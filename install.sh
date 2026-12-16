@@ -87,9 +87,13 @@ fi
 CURL_PROXY=()
 if [ -n "${PROXY_URL}" ]; then
     CURL_PROXY=(--proxy "${PROXY_URL}")
+    # 同时 export 给本脚本会调用的所有子进程（curl 等），
+    # 避免漏掉某个网络请求没有走代理。
+    export HTTPS_PROXY="${PROXY_URL}" https_proxy="${PROXY_URL}" \
+           HTTP_PROXY="${PROXY_URL}"  http_proxy="${PROXY_URL}" \
+           ALL_PROXY="${PROXY_URL}"   all_proxy="${PROXY_URL}"
+    export NO_PROXY="" no_proxy=""
     log "使用代理: ${PROXY_URL}"
-else
-    warn "未检测到代理环境变量；如需要请用 --proxy <url> 或 sudo -E 保留环境变量"
 fi
 
 # ---------- 权限检查 ----------
