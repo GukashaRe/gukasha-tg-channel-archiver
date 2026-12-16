@@ -16,11 +16,14 @@
 #   --uninstall                  卸载已安装的包
 #   --method <deb|rpm|tar>       指定安装方式(默认自动: 有 dpkg 用 deb, 有 rpm 用 rpm, 否则 tar)
 #   --prefix <路径>              tar 方式安装路径(默认 /usr/local/nginx)
+#   --proxy <url>                通过本地代理下载(如 http://127.0.0.1:10808)
 #   --help                       显示帮助
 #
 # 环境变量:
 #   NGINX_PQC_REPO  默认 GukashaRe/nginx-pqc-builder
 #   GITHUB_TOKEN    需要访问私有时使用(可选)
+#   HTTPS_PROXY / HTTP_PROXY / ALL_PROXY  自动作为 curl 代理使用
+#   （sudo 会清除环境变量，请用: ... | sudo -E bash）
 #
 set -euo pipefail
 
@@ -32,6 +35,7 @@ UPDATE=0
 UNINSTALL=0
 METHOD=""
 PREFIX=""
+PROXY_URL="${PROXY_URL:-${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-${all_proxy:-${ALL_PROXY:-}}}}}}}"
 
 log()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
@@ -49,12 +53,22 @@ while [ $# -gt 0 ]; do
         --openssl)    OPENSSL_VER="${2:-}"; shift 2 ;;
         --method)     METHOD="${2:-}"; shift 2 ;;
         --prefix)     PREFIX="${2:-}"; shift 2 ;;
+        --proxy)      PROXY_URL="${2:-}"; shift 2 ;;
         --update)     UPDATE=1; shift ;;
         --uninstall)  UNINSTALL=1; shift ;;
         --help|-h)    usage ;;
         *)            die "未知参数: $1 (--help 查看帮助)" ;;
     esac
 done
+
+# ---------- 代理配置 ----------
+# 与 curl 自己的环境变量行为保持一致：优先 PROXY_URL（--proxy 参数），
+# 否则自动读取 https_proxy / HTTPS_PROXY / http_proxy / HTTP_PROXY / ALL_PROXY。
+CURL_PROXY=()
+if [ -n "${PROXY_URL}" ]; then
+    CURL_PROXY=(--proxy "${PROXY_URL}")
+    log "使用代理: ${PROXY_URL}"
+fi
 
 # ---------- 权限检查 ----------
 if [ "$(id -u)" -ne 0 ]; then
@@ -99,7 +113,7 @@ if [ "${BRANCH}" = "stable" ]; then PARITY='$2 % 2 == 0'; else PARITY='$2 % 2 ==
 
 # 先查本仓库已发布的 Release（tag 形如 nginx-1.31.11-openssl-4.1.1），
 # 这样安装器只会挑到确实存在的构建，而不是上游刚发布、我们还没构建的版本。
-REPO_REL_TAGS=$(curl -fsSL "${AUTH[@]}" "${API}/repos/${REPO}/releases?per_page=100" 2>/dev/null \
+REPO_REL_TAGS=$(curl "${CURL_PROXY[@]}" -fsSL "${AUTH[@]}" "${API}/repos/${REPO}/releases?per_page=100" 2>/dev/null \
     | grep -oP '"tag_name":\s*"\K[^"]+' | sort -uV || true)
 
 if [ -z "${NGINX_VER}" ]; then
@@ -117,7 +131,7 @@ if [ -z "${OPENSSL_VER}" ]; then
     if [ -n "${TAG}" ]; then
         OPENSSL_VER="${TAG#*-openssl-}"
     else
-        OPENSSL_VER=$(curl -fsSL "${AUTH[@]}" "${API}/repos/openssl/openssl/releases" 2>/dev/null \
+        OPENSSL_VER=$(curl "${CURL_PROXY[@]}" -fsSL "${AUTH[@]}" "${API}/repos/openssl/openssl/releases" 2>/dev/null \
             | grep -oP '"tag_name":\s*"\K[^"]+' | grep -viE 'alpha|beta|pre' | head -1 || true)
     fi
 fi
@@ -130,7 +144,7 @@ log "目标版本: nginx ${NGINX_VER} + OpenSSL ${OPENSSL_VER} (tag: ${TAG})"
 # ---------- 解析 Release 资产 ----------
 # 不按文件名硬编码猜测：直接查询该 tag 的 release 资产列表，按后缀挑选。
 # （nFPM 会把版本号里的 ~ 等字符规范化，文件名和 tag 里的版本号不一定完全一致）
-REL_JSON="$(curl -fsSL "${AUTH[@]}" "${API}/repos/${REPO}/releases/tags/${TAG}" 2>/dev/null || true)"
+REL_JSON="$(curl "${CURL_PROXY[@]}" -fsSL "${AUTH[@]}" "${API}/repos/${REPO}/releases/tags/${TAG}" 2>/dev/null || true)"
 if [ -z "${REL_JSON}" ]; then
     die "找不到 Release ${TAG}。可能该版本尚未发布，请检查:
     https://github.com/${REPO}/releases/tag/${TAG}"
@@ -150,12 +164,12 @@ trap 'rm -rf "${TMPDIR}"' EXIT
 
 log "下载 ${ASSET} ..."
 BASE="https://github.com/${REPO}/releases/download/${TAG}"
-if ! curl -fsSL --retry 3 --retry-delay 2 -o "${TMPDIR}/${ASSET}" "${BASE}/${ASSET}"; then
+if ! curl "${CURL_PROXY[@]}" -fsSL --retry 3 --retry-delay 2 -o "${TMPDIR}/${ASSET}" "${BASE}/${ASSET}"; then
     die "下载失败。可能该版本尚未发布，请检查:
     https://github.com/${REPO}/releases/tag/${TAG}"
 fi
 # 下载校验和(存在则校验)
-if curl -fsSL --retry 3 -o "${TMPDIR}/SHA256SUMS" "${BASE}/SHA256SUMS" 2>/dev/null; then
+if curl "${CURL_PROXY[@]}" -fsSL --retry 3 -o "${TMPDIR}/SHA256SUMS" "${BASE}/SHA256SUMS" 2>/dev/null; then
     log "校验文件完整性 ..."
     (cd "${TMPDIR}" && sha256sum -c --ignore-missing SHA256SUMS) || die "SHA256 校验失败"
 fi

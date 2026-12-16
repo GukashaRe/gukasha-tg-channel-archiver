@@ -53,8 +53,22 @@ curl -fsSL .../install.sh | sudo bash -s -- --nginx 1.30.9 --openssl 4.1.1
 --uninstall             卸载
 --method deb|rpm|tar    指定安装方式（默认自动）
 --prefix <路径>         tar 方式的安装路径（默认 /usr/local/nginx）
+--proxy <url>           通过本地代理下载（如 http://127.0.0.1:10808）
 --help                  查看帮助
 ```
+
+使用本地代理（与 curl 的环境变量保持一致）：
+
+```bash
+# 方式 A：环境变量（注意 sudo 会清除环境变量，需要 -E）
+export HTTPS_PROXY=http://127.0.0.1:10808
+curl -fsSL .../install.sh | sudo -E bash -s -- --branch mainline
+
+# 方式 B：直接传参数
+curl -fsSL .../install.sh | sudo bash -s -- --branch mainline --proxy http://127.0.0.1:10808
+```
+
+脚本会自动读取 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`（大小写均可），并传给所有 curl 请求。
 
 ### 方式二：deb 手动安装
 
