@@ -3,7 +3,7 @@
 # nginx-pqc-builder 一键下载 & 安装 / 更新脚本
 #
 # 用法:
-#   安装最新版(稳定分支):   curl -fsSL https://raw.githubusercontent.com/GukashaRe/nginx-pqc-builder/main/install.sh | sudo bash
+#   安装最新版(稳定分支):   curl -fsSL https://github.com/GukashaRe/nginx-pqc-builder/raw/refs/heads/main/install.sh | sudo bash
 #   指定分支:               ... | sudo bash -s -- --branch mainline
 #   指定版本:               ... | sudo bash -s -- --nginx 1.30.9 --openssl 4.1.1
 #   更新:                   ... | sudo bash -s -- --update

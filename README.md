@@ -31,7 +31,7 @@
 一条命令自动下载并安装/更新到最新版本：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/GukashaRe/nginx-pqc-builder/main/install.sh | sudo bash
+curl -fsSL https://github.com/GukashaRe/nginx-pqc-builder/raw/refs/heads/main/install.sh | sudo bash
 ```
 
 指定 nginx 分支（稳定版 / 主线版）：
